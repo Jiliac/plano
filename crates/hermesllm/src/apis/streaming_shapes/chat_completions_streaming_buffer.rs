@@ -223,6 +223,36 @@ mod tests {
         );
     }
 
+    /// The terminal `response.completed` usage numbers must reach the
+    /// ChatCompletions wire. GPT56_RESPONSES_STREAM carries input=17, output=16,
+    /// total=33, cached=0, reasoning=9. Guards against a transpose or a dropped
+    /// field in `responses_usage_to_openai` — the only place a ChatCompletions
+    /// client sees these billing numbers.
+    #[test]
+    fn responses_upstream_usage_reaches_the_wire() {
+        let out = run(
+            &[GPT56_RESPONSES_STREAM.as_bytes()],
+            SupportedAPIsFromClient::OpenAIChatCompletions(OpenAIApi::ChatCompletions),
+            SupportedUpstreamAPIs::OpenAIResponsesAPI(OpenAIApi::Responses),
+        );
+        assert!(
+            out.contains("\"prompt_tokens\":17"),
+            "prompt_tokens must be 17. Output:\n{out}"
+        );
+        assert!(
+            out.contains("\"completion_tokens\":16"),
+            "completion_tokens must be 16. Output:\n{out}"
+        );
+        assert!(
+            out.contains("\"total_tokens\":33"),
+            "total_tokens must be 33. Output:\n{out}"
+        );
+        assert!(
+            out.contains("\"reasoning_tokens\":9"),
+            "reasoning_tokens must be 9. Output:\n{out}"
+        );
+    }
+
     #[test]
     fn responses_upstream_synthesizes_single_done_across_chunk_boundaries() {
         let bytes = GPT56_RESPONSES_STREAM.as_bytes();

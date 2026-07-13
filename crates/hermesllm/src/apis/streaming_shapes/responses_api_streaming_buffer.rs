@@ -226,7 +226,7 @@ impl ResponsesAPIStreamBuffer {
             conversation: None,
             previous_response_id: None,
             tools: vec![],
-            tool_choice: "auto".to_string(),
+            tool_choice: serde_json::Value::String("auto".to_string()),
             temperature: 1.0,
             top_p: 1.0,
             metadata: HashMap::new(),

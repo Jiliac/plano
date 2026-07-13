@@ -5,8 +5,7 @@ use crate::apis::anthropic::{
 };
 use crate::apis::openai::{ChatCompletionsStreamResponse, ToolCallDelta};
 use crate::apis::openai_responses::{
-    IncompleteReason, OutputItem, ResponseStatus, ResponseUsage, ResponsesAPIResponse,
-    ResponsesAPIStreamEvent,
+    IncompleteReason, OutputItem, ResponseUsage, ResponsesAPIResponse, ResponsesAPIStreamEvent,
 };
 use crate::clients::TransformError;
 use serde_json::Value;
@@ -261,9 +260,12 @@ impl TryFrom<ConverseStreamEvent> for MessagesStreamEvent {
 /// `Ping` (which the `AnthropicMessagesStreamBuffer` drops). The Anthropic block
 /// `index` is the Responses `output_index`.
 ///
-/// `MessageDelta` is emitted ONLY for `response.completed` — the buffer keys its
-/// synthesized `message_stop` on seeing a `MessageDelta`, so emitting one for any
-/// other event would close the stream prematurely.
+/// `MessageDelta` is emitted ONLY for the TERMINAL events `response.completed`,
+/// `response.incomplete`, `response.failed`, and the top-level `error` frame —
+/// the buffer keys its synthesized `message_stop` on seeing a `MessageDelta`, so
+/// emitting one for any other event would close the stream prematurely, and NOT
+/// emitting one on a terminal event would leave the stream unterminated (client
+/// hang). Codex sends no `[DONE]`, so these are the only stream closers.
 impl TryFrom<ResponsesAPIStreamEvent> for MessagesStreamEvent {
     type Error = TransformError;
 
@@ -357,9 +359,15 @@ impl TryFrom<ResponsesAPIStreamEvent> for MessagesStreamEvent {
                 delta: MessagesContentDelta::SignatureDelta { signature },
             }),
 
-            // Terminal event: carries stop_reason + usage. MUST be the only source
-            // of MessageDelta.
-            ResponsesAPIStreamEvent::ResponseCompleted { response, .. } => {
+            // Terminal events: carry stop_reason + usage. These are the ONLY
+            // sources of MessageDelta. `response.incomplete` (truncation, e.g.
+            // max_output_tokens) and `response.failed` (server error/moderation/
+            // rate-limit) arrive INSTEAD OF `response.completed`; without a
+            // MessageDelta the buffer never emits the closing ladder and the
+            // client hangs on a truncated 200.
+            ResponsesAPIStreamEvent::ResponseCompleted { response, .. }
+            | ResponsesAPIStreamEvent::ResponseIncomplete { response, .. }
+            | ResponsesAPIStreamEvent::ResponseFailed { response, .. } => {
                 Ok(MessagesStreamEvent::MessageDelta {
                     delta: MessagesMessageDelta {
                         stop_reason: responses_stop_reason(&response),
@@ -368,6 +376,18 @@ impl TryFrom<ResponsesAPIStreamEvent> for MessagesStreamEvent {
                     usage: responses_usage_to_anthropic(response.usage.as_ref()),
                 })
             }
+
+            // A top-level `error` frame is terminal on the Responses wire (no
+            // `response.completed` follows). Emit a MessageDelta so the stream
+            // still closes cleanly rather than hanging; Anthropic has no
+            // mid-stream error event to carry the code/message.
+            ResponsesAPIStreamEvent::Error { .. } => Ok(MessagesStreamEvent::MessageDelta {
+                delta: MessagesMessageDelta {
+                    stop_reason: MessagesStopReason::EndTurn,
+                    stop_sequence: None,
+                },
+                usage: responses_usage_to_anthropic(None),
+            }),
 
             // Lifecycle, content-part boundaries, reasoning-summary part/done,
             // *.done text/reasoning events, arguments.done, unknown/unmodeled
@@ -388,15 +408,13 @@ fn responses_stop_reason(response: &ResponsesAPIResponse) -> MessagesStopReason 
         return MessagesStopReason::ToolUse;
     }
 
-    // Truncated because the model hit its output token budget.
+    // Truncated because the model hit its output token budget. `incomplete_details`
+    // is populated on `response.incomplete` terminal events (and echoed on some
+    // `response.completed` payloads with status "incomplete").
     let hit_max_tokens = matches!(
         &response.incomplete_details,
         Some(details) if matches!(details.reason, IncompleteReason::MaxOutputTokens)
-    ) || (matches!(response.status, ResponseStatus::Incomplete)
-        && matches!(
-            &response.incomplete_details,
-            Some(details) if matches!(details.reason, IncompleteReason::MaxOutputTokens)
-        ));
+    );
     if hit_max_tokens {
         return MessagesStopReason::MaxTokens;
     }
@@ -787,6 +805,72 @@ mod responses_to_anthropic_tests {
             }
             other => panic!("expected MessageDelta, got {other:?}"),
         }
+    }
+
+    /// A terminal `response.incomplete` (truncation) must map to a MessageDelta
+    /// so the Anthropic closing ladder is emitted — it arrives INSTEAD OF
+    /// `response.completed`. Its max_output_tokens reason maps to `max_tokens`.
+    #[test]
+    fn incomplete_event_maps_to_message_delta_with_max_tokens() {
+        let event: ResponsesAPIStreamEvent = serde_json::from_str(
+            r#"{"type":"response.incomplete","response":{"id":"resp_1","object":"response","created_at":1,"status":"incomplete","error":null,"incomplete_details":{"reason":"max_output_tokens"},"model":"gpt-5.6","output":[],"usage":{"input_tokens":20,"output_tokens":100,"total_tokens":120},"metadata":{}},"sequence_number":9}"#,
+        )
+        .expect("response.incomplete must deserialize");
+        assert!(matches!(
+            event,
+            ResponsesAPIStreamEvent::ResponseIncomplete { .. }
+        ));
+        let out: MessagesStreamEvent = event.try_into().unwrap();
+        match out {
+            MessagesStreamEvent::MessageDelta { delta, usage } => {
+                assert_eq!(delta.stop_reason, MessagesStopReason::MaxTokens);
+                assert_eq!(usage.input_tokens, 20);
+                assert_eq!(usage.output_tokens, 100);
+            }
+            other => panic!("expected MessageDelta, got {other:?}"),
+        }
+    }
+
+    /// A terminal `response.failed` (server error/moderation/rate-limit) must map
+    /// to a MessageDelta so the stream still closes cleanly.
+    #[test]
+    fn failed_event_maps_to_message_delta() {
+        let event: ResponsesAPIStreamEvent = serde_json::from_str(
+            r#"{"type":"response.failed","response":{"id":"resp_1","object":"response","created_at":1,"status":"failed","error":{"code":"server_error","message":"boom"},"incomplete_details":null,"model":"gpt-5.6","output":[],"usage":null,"metadata":{}},"sequence_number":9}"#,
+        )
+        .expect("response.failed must deserialize");
+        assert!(matches!(
+            event,
+            ResponsesAPIStreamEvent::ResponseFailed { .. }
+        ));
+        let out: MessagesStreamEvent = event.try_into().unwrap();
+        assert!(matches!(out, MessagesStreamEvent::MessageDelta { .. }));
+    }
+
+    /// A `response.failed` whose `error.code` is not one this crate models must
+    /// still deserialize (via the `ResponseErrorCode::Unknown` catch-all) so the
+    /// terminal event is not silently dropped.
+    #[test]
+    fn failed_event_with_unmodeled_error_code_still_deserializes() {
+        let event: ResponsesAPIStreamEvent = serde_json::from_str(
+            r#"{"type":"response.failed","response":{"id":"resp_1","object":"response","created_at":1,"status":"failed","error":{"code":"moderation_blocked","message":"blocked"},"incomplete_details":null,"model":"gpt-5.6","output":[],"usage":null,"metadata":{}},"sequence_number":9}"#,
+        )
+        .expect("response.failed with unmodeled error code must deserialize");
+        let out: MessagesStreamEvent = event.try_into().unwrap();
+        assert!(matches!(out, MessagesStreamEvent::MessageDelta { .. }));
+    }
+
+    /// A top-level `error` frame is terminal on the Responses wire; it must map
+    /// to a MessageDelta (not Ping) so the stream closes instead of hanging.
+    #[test]
+    fn error_event_maps_to_message_delta() {
+        let event: ResponsesAPIStreamEvent = serde_json::from_str(
+            r#"{"type":"error","code":"rate_limit_exceeded","message":"slow down","sequence_number":9}"#,
+        )
+        .expect("error frame must deserialize");
+        assert!(matches!(event, ResponsesAPIStreamEvent::Error { .. }));
+        let out: MessagesStreamEvent = event.try_into().unwrap();
+        assert!(matches!(out, MessagesStreamEvent::MessageDelta { .. }));
     }
 
     #[test]

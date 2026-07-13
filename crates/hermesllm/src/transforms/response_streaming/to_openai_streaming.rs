@@ -639,8 +639,16 @@ impl TryFrom<ResponsesAPIStreamEvent> for ChatCompletionsStreamResponse {
                 None,
             )),
 
-            // Terminal event: final chunk with finish_reason + usage.
-            ResponsesAPIStreamEvent::ResponseCompleted { response, .. } => {
+            // Terminal events: final chunk with finish_reason + usage. Codex sends
+            // no `[DONE]`, so the buffer synthesizes it off the finish_reason —
+            // making these the only stream closers. `response.incomplete`
+            // (truncation) and `response.failed` (server error/moderation/
+            // rate-limit) arrive INSTEAD OF `response.completed`; without a
+            // finish_reason chunk the buffer never emits `[DONE]` and the client
+            // hangs on a truncated 200.
+            ResponsesAPIStreamEvent::ResponseCompleted { response, .. }
+            | ResponsesAPIStreamEvent::ResponseIncomplete { response, .. }
+            | ResponsesAPIStreamEvent::ResponseFailed { response, .. } => {
                 let finish_reason = responses_finish_reason(&response);
                 let usage = responses_usage_to_openai(response.usage.as_ref());
                 Ok(create_openai_chunk(
@@ -657,6 +665,24 @@ impl TryFrom<ResponsesAPIStreamEvent> for ChatCompletionsStreamResponse {
                     Some(usage),
                 ))
             }
+
+            // A top-level `error` frame is terminal on the Responses wire (no
+            // `response.completed` follows). Emit a final chunk with a
+            // finish_reason so the buffer still synthesizes `[DONE]` rather than
+            // leaving the client hanging.
+            ResponsesAPIStreamEvent::Error { .. } => Ok(create_openai_chunk(
+                "stream",
+                "unknown",
+                MessageDelta {
+                    role: None,
+                    content: None,
+                    refusal: None,
+                    function_call: None,
+                    tool_calls: None,
+                },
+                Some(FinishReason::Stop),
+                None,
+            )),
 
             // Reasoning, lifecycle, content-part boundaries, unknown events: no
             // ChatCompletions representation. Skip via Err (matches the empty /
@@ -712,5 +738,99 @@ fn responses_usage_to_openai(usage: Option<&ResponseUsage>) -> Usage {
             }),
         },
         None => Usage::default(),
+    }
+}
+
+#[cfg(test)]
+mod responses_to_openai_tests {
+    use super::*;
+
+    fn event(json: &str) -> ResponsesAPIStreamEvent {
+        serde_json::from_str(json).expect("valid Responses stream event")
+    }
+
+    /// The five usage fields (prompt/completion/total/cached/reasoning) must map
+    /// through onto the terminal ChatCompletions chunk. Guards against a
+    /// transpose (input<->output) or a dropped reasoning_tokens in a refactor —
+    /// the only path any ChatCompletions client sees these billing numbers.
+    #[test]
+    fn completed_maps_all_usage_fields_onto_terminal_chunk() {
+        let evt = event(
+            r#"{"type":"response.completed","response":{"id":"resp_1","object":"response","created_at":1,"status":"completed","error":null,"incomplete_details":null,"model":"gpt-5.6","output":[],"usage":{"input_tokens":17,"output_tokens":16,"total_tokens":33,"input_tokens_details":{"cached_tokens":4},"output_tokens_details":{"reasoning_tokens":9}},"metadata":{}},"sequence_number":10}"#,
+        );
+        let chunk: ChatCompletionsStreamResponse = evt.try_into().unwrap();
+        let usage = chunk.usage.expect("terminal chunk must carry usage");
+        assert_eq!(usage.prompt_tokens, 17);
+        assert_eq!(usage.completion_tokens, 16);
+        assert_eq!(usage.total_tokens, 33);
+        assert_eq!(
+            usage.prompt_tokens_details.and_then(|d| d.cached_tokens),
+            Some(4)
+        );
+        assert_eq!(
+            usage
+                .completion_tokens_details
+                .and_then(|d| d.reasoning_tokens),
+            Some(9)
+        );
+        assert_eq!(chunk.choices[0].finish_reason, Some(FinishReason::Stop));
+    }
+
+    /// `response.completed` whose output carries a function_call -> tool_calls.
+    #[test]
+    fn completed_with_function_call_maps_to_tool_calls_finish_reason() {
+        let evt = event(
+            r#"{"type":"response.completed","response":{"id":"resp_1","object":"response","created_at":1,"status":"completed","error":null,"incomplete_details":null,"model":"gpt-5.6","output":[{"type":"function_call","id":"fc_1","status":"completed","call_id":"call_a","name":"get_weather","arguments":"{}"}],"usage":null,"metadata":{}},"sequence_number":10}"#,
+        );
+        let chunk: ChatCompletionsStreamResponse = evt.try_into().unwrap();
+        assert_eq!(
+            chunk.choices[0].finish_reason,
+            Some(FinishReason::ToolCalls)
+        );
+    }
+
+    /// Terminal `response.incomplete` (max_output_tokens) -> finish_reason length,
+    /// exercising the `responses_finish_reason` Length path.
+    #[test]
+    fn incomplete_max_tokens_maps_to_length_finish_reason() {
+        let evt = event(
+            r#"{"type":"response.incomplete","response":{"id":"resp_1","object":"response","created_at":1,"status":"incomplete","error":null,"incomplete_details":{"reason":"max_output_tokens"},"model":"gpt-5.6","output":[],"usage":{"input_tokens":20,"output_tokens":100,"total_tokens":120},"metadata":{}},"sequence_number":10}"#,
+        );
+        let chunk: ChatCompletionsStreamResponse = evt.try_into().unwrap();
+        assert_eq!(chunk.choices[0].finish_reason, Some(FinishReason::Length));
+        assert_eq!(chunk.usage.unwrap().completion_tokens, 100);
+    }
+
+    /// Terminal `response.failed` produces a terminal chunk with a finish_reason
+    /// so the buffer synthesizes `[DONE]` rather than hanging.
+    #[test]
+    fn failed_maps_to_terminal_chunk_with_finish_reason() {
+        let evt = event(
+            r#"{"type":"response.failed","response":{"id":"resp_1","object":"response","created_at":1,"status":"failed","error":{"code":"server_error","message":"boom"},"incomplete_details":null,"model":"gpt-5.6","output":[],"usage":null,"metadata":{}},"sequence_number":10}"#,
+        );
+        let chunk: ChatCompletionsStreamResponse = evt.try_into().unwrap();
+        assert!(chunk.choices[0].finish_reason.is_some());
+    }
+
+    /// A top-level `error` frame maps to a terminal chunk (finish_reason present).
+    #[test]
+    fn error_frame_maps_to_terminal_chunk() {
+        let evt = event(
+            r#"{"type":"error","code":"rate_limit_exceeded","message":"slow down","sequence_number":10}"#,
+        );
+        let chunk: ChatCompletionsStreamResponse = evt.try_into().unwrap();
+        assert!(chunk.choices[0].finish_reason.is_some());
+    }
+
+    /// Negative Responses usage values must clamp to zero, not wrap.
+    #[test]
+    fn usage_negative_values_clamp_to_zero() {
+        let usage: ResponseUsage =
+            serde_json::from_str(r#"{"input_tokens":-1,"output_tokens":-5,"total_tokens":-3}"#)
+                .unwrap();
+        let out = responses_usage_to_openai(Some(&usage));
+        assert_eq!(out.prompt_tokens, 0);
+        assert_eq!(out.completion_tokens, 0);
+        assert_eq!(out.total_tokens, 0);
     }
 }

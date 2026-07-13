@@ -242,6 +242,10 @@ impl TryFrom<ResponsesInputConverter> for Vec<Message> {
                         InputItem::Reasoning { .. } => {
                             // ChatCompletions has no reasoning field; drop reasoning items.
                         }
+                        InputItem::Unknown(_) => {
+                            // Unmodeled hosted-tool items have no ChatCompletions
+                            // representation; skip them.
+                        }
                     }
                 }
 

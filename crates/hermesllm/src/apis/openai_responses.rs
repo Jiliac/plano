@@ -174,6 +174,12 @@ pub enum InputItem {
         call_id: String,
         output: serde_json::Value,
     },
+    /// Any input item whose `type` this crate does not model (hosted-tool
+    /// items such as `web_search_call`, `computer_call`, `code_interpreter_call`,
+    /// `mcp_call`, etc.). Carried verbatim so Responses identity-passthrough
+    /// requests replaying prior tool items round-trip instead of being rejected
+    /// with a 400. `Serialize` (untagged) re-emits the raw value flat.
+    Unknown(serde_json::Value),
     /// Reasoning item replayed from a prior turn (thinking blocks).
     Reasoning {
         #[serde(rename = "type")]
@@ -276,9 +282,13 @@ impl<'de> Deserialize<'de> for InputItem {
                 let msg: InputMessage = serde_json::from_value(value).map_err(Error::custom)?;
                 Ok(InputItem::Message(msg))
             }
-            Some(other) => Err(Error::custom(format!(
-                "unsupported input item type: {other}"
-            ))),
+            // An input-item `type` this crate does not model. Preserve it
+            // verbatim so identity-passthrough requests replaying hosted-tool
+            // items (web_search_call, computer_call, code_interpreter_call,
+            // mcp_call, ...) round-trip instead of failing the whole request
+            // with a 400. Mirrors the `#[serde(other)]` catch-all on the stream
+            // event enum.
+            Some(_) => Ok(InputItem::Unknown(value)),
         }
     }
 }
@@ -561,9 +571,15 @@ pub struct ResponsesAPIResponse {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub tools: Vec<Tool>,
 
-    /// Tool choice setting
+    /// Tool choice setting. Typed as a permissive `Value` because the backend
+    /// echoes back whatever the request sent: a string (`"auto"`/`"none"`/
+    /// `"required"`) for the default case, but an OBJECT
+    /// (`{"type":"function","name":"X"}`) when the client forced a specific tool.
+    /// A `String` field cannot hold the object form and the whole terminal
+    /// `response.completed` event would fail to deserialize and be dropped,
+    /// truncating the stream.
     #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub tool_choice: String,
+    pub tool_choice: serde_json::Value,
 
     /// Temperature setting
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -654,6 +670,12 @@ pub enum ResponseErrorCode {
     EmptyImageFile,
     FailedToDownloadImage,
     ImageFileNotFound,
+    /// Any error code this crate does not model. Prevents a terminal
+    /// `response.failed` event (whose `error.code` may be an unmodeled value
+    /// such as a moderation code) from failing to deserialize and being
+    /// silently dropped, which would truncate the stream with no closing ladder.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Incomplete details
@@ -945,6 +967,25 @@ pub enum ResponsesAPIStreamEvent {
     /// Response completed
     #[serde(rename = "response.completed")]
     ResponseCompleted {
+        response: ResponsesAPIResponse,
+        sequence_number: i32,
+    },
+
+    /// Response incomplete — TERMINAL event emitted instead of
+    /// `response.completed` when generation is truncated (e.g. the model hits
+    /// its output-token cap). Carries the final response object, so it must
+    /// drive the closing ladder just like `response.completed`.
+    #[serde(rename = "response.incomplete")]
+    ResponseIncomplete {
+        response: ResponsesAPIResponse,
+        sequence_number: i32,
+    },
+
+    /// Response failed — TERMINAL event emitted instead of `response.completed`
+    /// on a mid-stream server error, moderation block, or rate-limit. Carries
+    /// the final response object; must drive the closing ladder.
+    #[serde(rename = "response.failed")]
+    ResponseFailed {
         response: ResponsesAPIResponse,
         sequence_number: i32,
     },
@@ -1516,6 +1557,8 @@ impl From<ResponsesAPIStreamEvent> for String {
             ResponsesAPIStreamEvent::ResponseCreated { .. } => "response.created",
             ResponsesAPIStreamEvent::ResponseInProgress { .. } => "response.in_progress",
             ResponsesAPIStreamEvent::ResponseCompleted { .. } => "response.completed",
+            ResponsesAPIStreamEvent::ResponseIncomplete { .. } => "response.incomplete",
+            ResponsesAPIStreamEvent::ResponseFailed { .. } => "response.failed",
             ResponsesAPIStreamEvent::ResponseOutputItemAdded { .. } => "response.output_item.added",
             ResponsesAPIStreamEvent::ResponseOutputItemDone { .. } => "response.output_item.done",
             ResponsesAPIStreamEvent::ResponseContentPartAdded { .. } => {
@@ -1632,6 +1675,8 @@ impl crate::providers::streaming_response::ProviderStreamResponse for ResponsesA
             ResponsesAPIStreamEvent::ResponseCreated { .. } => "response.created",
             ResponsesAPIStreamEvent::ResponseInProgress { .. } => "response.in_progress",
             ResponsesAPIStreamEvent::ResponseCompleted { .. } => "response.completed",
+            ResponsesAPIStreamEvent::ResponseIncomplete { .. } => "response.incomplete",
+            ResponsesAPIStreamEvent::ResponseFailed { .. } => "response.failed",
             ResponsesAPIStreamEvent::ResponseOutputItemAdded { .. } => "response.output_item.added",
             ResponsesAPIStreamEvent::ResponseOutputItemDone { .. } => "response.output_item.done",
             ResponsesAPIStreamEvent::ResponseContentPartAdded { .. } => {
@@ -1724,8 +1769,80 @@ mod tests {
         assert_eq!(resp.temperature, 0.0);
         assert_eq!(resp.top_p, 0.0);
         assert!(!resp.parallel_tool_calls);
-        assert!(resp.tool_choice.is_empty());
+        assert!(resp.tool_choice.is_null());
         assert!(resp.tools.is_empty());
+    }
+
+    /// Regression: when a client forces a specific tool, the Responses backend
+    /// echoes `tool_choice` back as an OBJECT
+    /// (`{"type":"function","name":"X"}`) in the terminal `response.completed`.
+    /// `tool_choice` must be a permissive `Value` — a `String` field would fail
+    /// with `invalid type: map, expected a string`, dropping the completed event
+    /// and truncating the stream. Also cover the plain-string and object forms.
+    #[test]
+    fn test_responses_response_tolerates_object_form_tool_choice() {
+        let object_form = r#"{
+            "id":"resp_1","object":"response","created_at":1,"status":"completed",
+            "error":null,"incomplete_details":null,"model":"gpt-5.6",
+            "output":[],"usage":null,
+            "tool_choice":{"type":"function","name":"get_weather"},"metadata":{}
+        }"#;
+        let resp: ResponsesAPIResponse =
+            serde_json::from_str(object_form).expect("object-form tool_choice must deserialize");
+        assert_eq!(
+            resp.tool_choice,
+            json!({"type":"function","name":"get_weather"})
+        );
+
+        // The plain-string form must still deserialize.
+        let string_form = r#"{
+            "id":"resp_2","object":"response","created_at":1,"status":"completed",
+            "error":null,"incomplete_details":null,"model":"gpt-5.6",
+            "output":[],"usage":null,"tool_choice":"auto","metadata":{}
+        }"#;
+        let resp: ResponsesAPIResponse =
+            serde_json::from_str(string_form).expect("string-form tool_choice must deserialize");
+        assert_eq!(resp.tool_choice, json!("auto"));
+    }
+
+    /// Regression: a Responses identity-passthrough request replaying a prior
+    /// hosted-tool item (`web_search_call`, `computer_call`, ...) whose `type`
+    /// this crate does not model must NOT reject the whole request. The unknown
+    /// item deserializes into `InputItem::Unknown` and round-trips verbatim
+    /// through serialize, rather than hard-erroring (which would 400 the request).
+    #[test]
+    fn test_input_item_unknown_type_round_trips() {
+        // A hosted-tool item shape the crate does not model.
+        let raw = json!({
+            "type": "web_search_call",
+            "id": "ws_123",
+            "status": "completed",
+            "action": {"type": "search", "query": "rust serde"}
+        });
+        let item: InputItem =
+            serde_json::from_value(raw.clone()).expect("unknown input item must deserialize");
+        assert!(matches!(item, InputItem::Unknown(_)));
+        // Untagged serialize must re-emit the original object verbatim.
+        assert_eq!(serde_json::to_value(&item).unwrap(), raw);
+
+        // A full multi-turn request replaying the item must parse (no 400).
+        let req_bytes = br#"{
+            "model":"gpt-5.6",
+            "input":[
+                {"type":"web_search_call","id":"ws_123","status":"completed"},
+                {"type":"message","role":"user","content":"hi"}
+            ]
+        }"#;
+        let req = ResponsesAPIRequest::try_from(req_bytes.as_slice())
+            .expect("request replaying an unmodeled hosted-tool item must not be rejected");
+        match req.input {
+            InputParam::Items(items) => {
+                assert_eq!(items.len(), 2);
+                assert!(matches!(items[0], InputItem::Unknown(_)));
+                assert!(matches!(items[1], InputItem::Message(_)));
+            }
+            other => panic!("expected InputParam::Items, got {other:?}"),
+        }
     }
 
     /// Task C guard: a reasoning output item deserializes WITHOUT a `summary`

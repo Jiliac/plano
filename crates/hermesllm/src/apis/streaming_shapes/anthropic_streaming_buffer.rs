@@ -1300,6 +1300,141 @@ data: [DONE]"#;
         );
     }
 
+    /// Terminal `response.incomplete` (truncation, e.g. max_output_tokens)
+    /// arrives INSTEAD OF `response.completed`. Some text streams, then the
+    /// stream terminates with `response.incomplete`; the full Anthropic closing
+    /// ladder must still emit (content_block_stop -> message_delta -> message_stop)
+    /// with stop_reason max_tokens — otherwise the client hangs on a truncated 200.
+    const GPT56_RESPONSE_INCOMPLETE: &str = concat!(
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"content_index\":0,\"delta\":\"partial answer\",\"item_id\":\"msg_1\",\"output_index\":0,\"sequence_number\":4}\n\n",
+        "event: response.incomplete\n",
+        "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"created_at\":1,\"status\":\"incomplete\",\"error\":null,\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"model\":\"gpt-5.6\",\"output\":[],\"usage\":{\"input_tokens\":20,\"output_tokens\":100,\"total_tokens\":120},\"metadata\":{}},\"sequence_number\":5}\n\n",
+    );
+
+    #[test]
+    fn responses_incomplete_terminal_event_emits_closing_ladder() {
+        let out = run_responses_to_anthropic(&[GPT56_RESPONSE_INCOMPLETE.as_bytes()]);
+        assert_eq!(
+            out.matches("event: content_block_stop").count(),
+            out.matches("event: content_block_start").count(),
+            "content_block_start/stop must stay balanced. Output:\n{out}"
+        );
+        assert_eq!(
+            out.matches("event: message_delta").count(),
+            1,
+            "closing message_delta must be emitted exactly once. Output:\n{out}"
+        );
+        assert_eq!(
+            out.matches("event: message_stop").count(),
+            1,
+            "exactly one message_stop must be emitted. Output:\n{out}"
+        );
+        assert!(
+            out.contains("\"stop_reason\":\"max_tokens\""),
+            "truncation must surface stop_reason max_tokens. Output:\n{out}"
+        );
+        assert!(
+            out.contains("\"output_tokens\":100"),
+            "terminal usage must carry through. Output:\n{out}"
+        );
+    }
+
+    /// Terminal `response.failed` (server error/moderation/rate-limit) arrives
+    /// INSTEAD OF `response.completed`. The closing ladder must still emit.
+    const GPT56_RESPONSE_FAILED: &str = concat!(
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"content_index\":0,\"delta\":\"so far\",\"item_id\":\"msg_1\",\"output_index\":0,\"sequence_number\":4}\n\n",
+        "event: response.failed\n",
+        "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"created_at\":1,\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"boom\"},\"incomplete_details\":null,\"model\":\"gpt-5.6\",\"output\":[],\"usage\":null,\"metadata\":{}},\"sequence_number\":5}\n\n",
+    );
+
+    #[test]
+    fn responses_failed_terminal_event_emits_closing_ladder() {
+        let out = run_responses_to_anthropic(&[GPT56_RESPONSE_FAILED.as_bytes()]);
+        assert_eq!(
+            out.matches("event: content_block_stop").count(),
+            out.matches("event: content_block_start").count(),
+            "content_block_start/stop must stay balanced. Output:\n{out}"
+        );
+        assert_eq!(
+            out.matches("event: message_delta").count(),
+            1,
+            "closing message_delta must be emitted exactly once. Output:\n{out}"
+        );
+        assert_eq!(
+            out.matches("event: message_stop").count(),
+            1,
+            "exactly one message_stop must be emitted. Output:\n{out}"
+        );
+    }
+
+    /// A top-level `error` frame is terminal on the Responses wire. The stream
+    /// must close (message_delta + message_stop) rather than hang.
+    const GPT56_ERROR_FRAME: &str = concat!(
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"content_index\":0,\"delta\":\"partial\",\"item_id\":\"msg_1\",\"output_index\":0,\"sequence_number\":4}\n\n",
+        "event: error\n",
+        "data: {\"type\":\"error\",\"code\":\"rate_limit_exceeded\",\"message\":\"slow down\",\"sequence_number\":5}\n\n",
+    );
+
+    #[test]
+    fn responses_error_frame_emits_closing_ladder() {
+        let out = run_responses_to_anthropic(&[GPT56_ERROR_FRAME.as_bytes()]);
+        assert_eq!(
+            out.matches("event: message_delta").count(),
+            1,
+            "closing message_delta must be emitted exactly once. Output:\n{out}"
+        );
+        assert_eq!(
+            out.matches("event: message_stop").count(),
+            1,
+            "exactly one message_stop must be emitted. Output:\n{out}"
+        );
+        assert_eq!(
+            out.matches("event: content_block_stop").count(),
+            out.matches("event: content_block_start").count(),
+            "content_block_start/stop must stay balanced. Output:\n{out}"
+        );
+    }
+
+    /// Finding-7 guard: Codex streams a tool call via `output_item.added` (which
+    /// opens a tool_use block, setting `saw_tool_use`) yet returns an EMPTY
+    /// `response.completed.output`, so the transform derives stop_reason
+    /// `end_turn`. The buffer's `saw_tool_use` rewrite must flip that to
+    /// `tool_use`, or Anthropic clients would never execute the streamed call.
+    const RESPONSES_TOOL_CALL_EMPTY_OUTPUT_ANTHROPIC: &str = concat!(
+        "event: response.output_item.added\n",
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"status\":\"in_progress\",\"call_id\":\"call_abc\",\"name\":\"get_weather\",\"arguments\":null},\"sequence_number\":0}\n\n",
+        "event: response.function_call_arguments.delta\n",
+        "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"item_id\":\"fc_1\",\"delta\":\"{\\\"city\\\":\\\"SF\\\"}\",\"sequence_number\":1}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"created_at\":1,\"status\":\"completed\",\"error\":null,\"incomplete_details\":null,\"model\":\"gpt-5.6\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15},\"parallel_tool_calls\":true,\"tools\":[],\"tool_choice\":\"auto\",\"temperature\":1.0,\"top_p\":1.0,\"metadata\":{}},\"sequence_number\":2}\n\n",
+    );
+
+    #[test]
+    fn responses_tool_call_empty_output_rewrites_end_turn_to_tool_use() {
+        let out =
+            run_responses_to_anthropic(&[RESPONSES_TOOL_CALL_EMPTY_OUTPUT_ANTHROPIC.as_bytes()]);
+        assert!(
+            out.contains("\"type\":\"tool_use\""),
+            "must open a tool_use block. Output:\n{out}"
+        );
+        assert!(
+            out.contains("\"stop_reason\":\"tool_use\""),
+            "empty completed output must still yield stop_reason tool_use (buffer rewrite). Output:\n{out}"
+        );
+        assert!(
+            !out.contains("\"stop_reason\":\"end_turn\""),
+            "end_turn must not leak after a streamed tool call. Output:\n{out}"
+        );
+        assert_eq!(
+            out.matches("event: message_stop").count(),
+            1,
+            "exactly one message_stop. Output:\n{out}"
+        );
+    }
+
     #[test]
     fn responses_stream_replay_is_stable_across_chunk_boundaries() {
         let whole = normalize_msg_id(&run_responses_to_anthropic(&[
