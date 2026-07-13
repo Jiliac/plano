@@ -170,6 +170,10 @@ pub enum MessagesContentBlock {
         signature: Option<String>,
         cache_control: Option<MessagesCacheControl>,
     },
+    RedactedThinking {
+        data: String,
+        cache_control: Option<MessagesCacheControl>,
+    },
     Image {
         source: MessagesImageSource,
     },
@@ -1542,5 +1546,27 @@ mod tests {
 
         let serialized_json = serde_json::to_value(&deserialized_request).unwrap();
         assert_eq!(request_json, serialized_json);
+    }
+
+    #[test]
+    fn test_redacted_thinking_block_roundtrip() {
+        let json = json!({
+            "type": "redacted_thinking",
+            "data": "encrypted-reasoning-payload"
+        });
+        let block: MessagesContentBlock = serde_json::from_value(json).unwrap();
+        match &block {
+            MessagesContentBlock::RedactedThinking {
+                data,
+                cache_control,
+            } => {
+                assert_eq!(data, "encrypted-reasoning-payload");
+                assert!(cache_control.is_none());
+            }
+            _ => panic!("expected RedactedThinking"),
+        }
+        let serialized = serde_json::to_value(&block).unwrap();
+        assert_eq!(serialized["type"], "redacted_thinking");
+        assert_eq!(serialized["data"], "encrypted-reasoning-payload");
     }
 }

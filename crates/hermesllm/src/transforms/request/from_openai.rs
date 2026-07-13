@@ -201,6 +201,9 @@ impl TryFrom<ResponsesInputConverter> for Vec<Message> {
                         }
                         InputItem::FunctionCall {
                             item_type: _,
+                            // Item id (e.g. `fc_*`) is not used by ChatCompletions;
+                            // the tool-call linkage flows through `call_id`.
+                            id: _,
                             name,
                             arguments,
                             call_id,
@@ -234,6 +237,9 @@ impl TryFrom<ResponsesInputConverter> for Vec<Message> {
                         InputItem::ItemReference { .. } => {
                             // Item references/unknown entries are metadata-like and can be skipped
                             // for chat-completions conversion.
+                        }
+                        InputItem::Reasoning { .. } => {
+                            // ChatCompletions has no reasoning field; drop reasoning items.
                         }
                     }
                 }
@@ -1415,6 +1421,7 @@ mod tests {
                 }),
                 InputItem::FunctionCall {
                     item_type: "function_call".to_string(),
+                    id: None,
                     name: "exec_command".to_string(),
                     arguments: "{\"cmd\":\"pwd\"}".to_string(),
                     call_id: "toolu_abc123".to_string(),

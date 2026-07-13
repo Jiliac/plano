@@ -121,7 +121,14 @@ pub enum InputParam {
 }
 
 /// Input item - can be a message, item reference, function call output, etc.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// `Deserialize` is implemented manually (dispatching on the `"type"` field)
+/// rather than derived with `#[serde(untagged)]`: an untagged enum matches
+/// variants in declaration order, so the `ItemReference` shape (`{type, id}`)
+/// would structurally swallow `FunctionCall`/`Reasoning` items that also carry
+/// `type`+`id`. `Serialize` stays derived as untagged so each variant emits its
+/// inner fields flat.
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum InputItem {
     /// Input message (role + content)
@@ -136,6 +143,9 @@ pub enum InputItem {
     FunctionCall {
         #[serde(rename = "type")]
         item_type: String,
+        /// Item id (e.g. `fc_*`); distinct from `call_id`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
         name: String,
         arguments: String,
         call_id: String,
@@ -147,6 +157,113 @@ pub enum InputItem {
         call_id: String,
         output: serde_json::Value,
     },
+    /// Reasoning item replayed from a prior turn (thinking blocks).
+    Reasoning {
+        #[serde(rename = "type")]
+        item_type: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        summary: Vec<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        content: Vec<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        encrypted_content: Option<String>,
+    },
+}
+
+impl<'de> Deserialize<'de> for InputItem {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::Error;
+
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let type_tag = value.get("type").and_then(serde_json::Value::as_str);
+
+        match type_tag {
+            Some("item_reference") => {
+                #[derive(Deserialize)]
+                struct Ref {
+                    #[serde(rename = "type")]
+                    item_type: String,
+                    id: String,
+                }
+                let r: Ref = serde_json::from_value(value).map_err(Error::custom)?;
+                Ok(InputItem::ItemReference {
+                    item_type: r.item_type,
+                    id: r.id,
+                })
+            }
+            Some("function_call") => {
+                #[derive(Deserialize)]
+                struct Call {
+                    #[serde(rename = "type")]
+                    item_type: String,
+                    #[serde(default)]
+                    id: Option<String>,
+                    name: String,
+                    arguments: String,
+                    call_id: String,
+                }
+                let c: Call = serde_json::from_value(value).map_err(Error::custom)?;
+                Ok(InputItem::FunctionCall {
+                    item_type: c.item_type,
+                    id: c.id,
+                    name: c.name,
+                    arguments: c.arguments,
+                    call_id: c.call_id,
+                })
+            }
+            Some("function_call_output") => {
+                #[derive(Deserialize)]
+                struct CallOutput {
+                    #[serde(rename = "type")]
+                    item_type: String,
+                    call_id: String,
+                    output: serde_json::Value,
+                }
+                let c: CallOutput = serde_json::from_value(value).map_err(Error::custom)?;
+                Ok(InputItem::FunctionCallOutput {
+                    item_type: c.item_type,
+                    call_id: c.call_id,
+                    output: c.output,
+                })
+            }
+            Some("reasoning") => {
+                #[derive(Deserialize)]
+                struct ReasoningItem {
+                    #[serde(rename = "type")]
+                    item_type: String,
+                    #[serde(default)]
+                    id: Option<String>,
+                    #[serde(default)]
+                    summary: Vec<serde_json::Value>,
+                    #[serde(default)]
+                    content: Vec<serde_json::Value>,
+                    #[serde(default)]
+                    encrypted_content: Option<String>,
+                }
+                let r: ReasoningItem = serde_json::from_value(value).map_err(Error::custom)?;
+                Ok(InputItem::Reasoning {
+                    item_type: r.item_type,
+                    id: r.id,
+                    summary: r.summary,
+                    content: r.content,
+                    encrypted_content: r.encrypted_content,
+                })
+            }
+            // No `type`, or an explicit `"message"` tag: a plain input message.
+            None | Some("message") => {
+                let msg: InputMessage = serde_json::from_value(value).map_err(Error::custom)?;
+                Ok(InputItem::Message(msg))
+            }
+            Some(other) => Err(Error::custom(format!(
+                "unsupported input item type: {other}"
+            ))),
+        }
+    }
 }
 
 /// Input message with role and content
@@ -986,6 +1103,66 @@ pub enum ResponsesAPIStreamEvent {
         sequence_number: i32,
     },
 
+    /// Reasoning summary part added
+    #[serde(rename = "response.reasoning_summary_part.added")]
+    ResponseReasoningSummaryPartAdded {
+        item_id: String,
+        output_index: i32,
+        summary_index: i32,
+        part: serde_json::Value,
+        sequence_number: i32,
+    },
+
+    /// Reasoning summary part done
+    #[serde(rename = "response.reasoning_summary_part.done")]
+    ResponseReasoningSummaryPartDone {
+        item_id: String,
+        output_index: i32,
+        summary_index: i32,
+        part: serde_json::Value,
+        sequence_number: i32,
+    },
+
+    /// Reasoning summary text delta
+    #[serde(rename = "response.reasoning_summary_text.delta")]
+    ResponseReasoningSummaryTextDelta {
+        item_id: String,
+        output_index: i32,
+        summary_index: i32,
+        delta: String,
+        sequence_number: i32,
+    },
+
+    /// Reasoning summary text done
+    #[serde(rename = "response.reasoning_summary_text.done")]
+    ResponseReasoningSummaryTextDone {
+        item_id: String,
+        output_index: i32,
+        summary_index: i32,
+        text: String,
+        sequence_number: i32,
+    },
+
+    /// Reasoning text delta
+    #[serde(rename = "response.reasoning_text.delta")]
+    ResponseReasoningTextDelta {
+        item_id: String,
+        output_index: i32,
+        content_index: i32,
+        delta: String,
+        sequence_number: i32,
+    },
+
+    /// Reasoning text done
+    #[serde(rename = "response.reasoning_text.done")]
+    ResponseReasoningTextDone {
+        item_id: String,
+        output_index: i32,
+        content_index: i32,
+        text: String,
+        sequence_number: i32,
+    },
+
     /// Error event
     Error {
         code: String,
@@ -995,6 +1172,11 @@ pub enum ResponsesAPIStreamEvent {
 
     /// Done event (end of stream)
     Done { sequence_number: i32 },
+
+    /// Catch-all for event types this crate does not model, so future Codex
+    /// event kinds can never break stream dispatch.
+    #[serde(other)]
+    Unknown,
 }
 
 // ============================================================================
@@ -1347,8 +1529,27 @@ impl From<ResponsesAPIStreamEvent> for String {
             ResponsesAPIStreamEvent::ResponseCustomToolCallInputDone { .. } => {
                 "response.custom_tool_call.input.done"
             }
+            ResponsesAPIStreamEvent::ResponseReasoningSummaryPartAdded { .. } => {
+                "response.reasoning_summary_part.added"
+            }
+            ResponsesAPIStreamEvent::ResponseReasoningSummaryPartDone { .. } => {
+                "response.reasoning_summary_part.done"
+            }
+            ResponsesAPIStreamEvent::ResponseReasoningSummaryTextDelta { .. } => {
+                "response.reasoning_summary_text.delta"
+            }
+            ResponsesAPIStreamEvent::ResponseReasoningSummaryTextDone { .. } => {
+                "response.reasoning_summary_text.done"
+            }
+            ResponsesAPIStreamEvent::ResponseReasoningTextDelta { .. } => {
+                "response.reasoning_text.delta"
+            }
+            ResponsesAPIStreamEvent::ResponseReasoningTextDone { .. } => {
+                "response.reasoning_text.done"
+            }
             ResponsesAPIStreamEvent::Error { .. } => "error",
             ResponsesAPIStreamEvent::Done { .. } => "done",
+            ResponsesAPIStreamEvent::Unknown => "unknown",
         };
 
         let event = format!("event: {}\n", event_type);
@@ -1444,8 +1645,27 @@ impl crate::providers::streaming_response::ProviderStreamResponse for ResponsesA
             ResponsesAPIStreamEvent::ResponseCustomToolCallInputDone { .. } => {
                 "response.custom_tool_call.input.done"
             }
+            ResponsesAPIStreamEvent::ResponseReasoningSummaryPartAdded { .. } => {
+                "response.reasoning_summary_part.added"
+            }
+            ResponsesAPIStreamEvent::ResponseReasoningSummaryPartDone { .. } => {
+                "response.reasoning_summary_part.done"
+            }
+            ResponsesAPIStreamEvent::ResponseReasoningSummaryTextDelta { .. } => {
+                "response.reasoning_summary_text.delta"
+            }
+            ResponsesAPIStreamEvent::ResponseReasoningSummaryTextDone { .. } => {
+                "response.reasoning_summary_text.done"
+            }
+            ResponsesAPIStreamEvent::ResponseReasoningTextDelta { .. } => {
+                "response.reasoning_text.delta"
+            }
+            ResponsesAPIStreamEvent::ResponseReasoningTextDone { .. } => {
+                "response.reasoning_text.done"
+            }
             ResponsesAPIStreamEvent::Error { .. } => "error",
             ResponsesAPIStreamEvent::Done { .. } => "done",
+            ResponsesAPIStreamEvent::Unknown => "unknown",
         })
     }
 }
@@ -1809,6 +2029,165 @@ mod tests {
         let input = &serialized["input"];
         assert_eq!(input[0]["content"][0]["type"], "input_text");
         assert_eq!(input[1]["content"][0]["type"], "output_text");
+    }
+
+    #[test]
+    fn test_input_item_reasoning_roundtrip() {
+        // With encrypted_content and a non-empty summary.
+        let json = json!({
+            "type": "reasoning",
+            "id": "rs_abc123",
+            "summary": [{"type": "summary_text", "text": "planning"}],
+            "encrypted_content": "ZW5jcnlwdGVk"
+        });
+        let item: InputItem = serde_json::from_value(json).unwrap();
+        match &item {
+            InputItem::Reasoning {
+                item_type,
+                id,
+                summary,
+                content,
+                encrypted_content,
+            } => {
+                assert_eq!(item_type, "reasoning");
+                assert_eq!(id.as_deref(), Some("rs_abc123"));
+                assert_eq!(summary.len(), 1);
+                assert!(content.is_empty());
+                assert_eq!(encrypted_content.as_deref(), Some("ZW5jcnlwdGVk"));
+            }
+            _ => panic!("expected Reasoning"),
+        }
+        // Round-trip serialize preserves the type tag and encrypted_content.
+        let serialized = serde_json::to_value(&item).unwrap();
+        assert_eq!(serialized["type"], "reasoning");
+        assert_eq!(serialized["encrypted_content"], "ZW5jcnlwdGVk");
+
+        // Without encrypted_content and with an empty summary: summary must be
+        // omitted on serialize, and encrypted_content absent.
+        let minimal = json!({"type": "reasoning", "id": "rs_min"});
+        let item: InputItem = serde_json::from_value(minimal).unwrap();
+        match &item {
+            InputItem::Reasoning {
+                summary,
+                content,
+                encrypted_content,
+                ..
+            } => {
+                assert!(summary.is_empty());
+                assert!(content.is_empty());
+                assert!(encrypted_content.is_none());
+            }
+            _ => panic!("expected Reasoning"),
+        }
+        let serialized = serde_json::to_value(&item).unwrap();
+        assert!(
+            serialized.get("summary").is_none(),
+            "empty summary should be omitted"
+        );
+        assert!(serialized.get("encrypted_content").is_none());
+    }
+
+    #[test]
+    fn test_input_item_function_call_not_swallowed_by_item_reference() {
+        // A function_call carrying BOTH id and call_id must deserialize to
+        // FunctionCall (not ItemReference, whose shape is {type, id}).
+        let json = json!({
+            "type": "function_call",
+            "id": "fc_abc123",
+            "call_id": "call_abc123",
+            "name": "get_weather",
+            "arguments": "{\"location\":\"SF\"}"
+        });
+        let item: InputItem = serde_json::from_value(json).unwrap();
+        match item {
+            InputItem::FunctionCall {
+                id, call_id, name, ..
+            } => {
+                assert_eq!(id.as_deref(), Some("fc_abc123"));
+                assert_eq!(call_id, "call_abc123");
+                assert_eq!(name, "get_weather");
+            }
+            _ => panic!("expected FunctionCall, got {item:?}"),
+        }
+
+        // An item_reference object still deserializes to ItemReference.
+        let json = json!({"type": "item_reference", "id": "msg_ref_1"});
+        let item: InputItem = serde_json::from_value(json).unwrap();
+        match item {
+            InputItem::ItemReference { item_type, id } => {
+                assert_eq!(item_type, "item_reference");
+                assert_eq!(id, "msg_ref_1");
+            }
+            _ => panic!("expected ItemReference, got {item:?}"),
+        }
+    }
+
+    #[test]
+    fn test_reasoning_summary_stream_events_deserialize() {
+        let delta = json!({
+            "type": "response.reasoning_summary_text.delta",
+            "item_id": "rs_1",
+            "output_index": 0,
+            "summary_index": 0,
+            "delta": "think",
+            "sequence_number": 3
+        });
+        let event: ResponsesAPIStreamEvent = serde_json::from_value(delta).unwrap();
+        match event {
+            ResponsesAPIStreamEvent::ResponseReasoningSummaryTextDelta {
+                item_id,
+                summary_index,
+                delta,
+                ..
+            } => {
+                assert_eq!(item_id, "rs_1");
+                assert_eq!(summary_index, 0);
+                assert_eq!(delta, "think");
+            }
+            _ => panic!("expected ResponseReasoningSummaryTextDelta"),
+        }
+
+        let part_added = json!({
+            "type": "response.reasoning_summary_part.added",
+            "item_id": "rs_1",
+            "output_index": 0,
+            "summary_index": 0,
+            "part": {"type": "summary_text", "text": ""},
+            "sequence_number": 2
+        });
+        let event: ResponsesAPIStreamEvent = serde_json::from_value(part_added).unwrap();
+        assert!(matches!(
+            event,
+            ResponsesAPIStreamEvent::ResponseReasoningSummaryPartAdded { .. }
+        ));
+
+        let text_done = json!({
+            "type": "response.reasoning_text.done",
+            "item_id": "rs_1",
+            "output_index": 0,
+            "content_index": 0,
+            "text": "final reasoning",
+            "sequence_number": 9
+        });
+        let event: ResponsesAPIStreamEvent = serde_json::from_value(text_done).unwrap();
+        match event {
+            ResponsesAPIStreamEvent::ResponseReasoningTextDone { text, .. } => {
+                assert_eq!(text, "final reasoning");
+            }
+            _ => panic!("expected ResponseReasoningTextDone"),
+        }
+    }
+
+    #[test]
+    fn test_unknown_stream_event_deserializes_to_unknown() {
+        let json = json!({
+            "type": "response.some_future_event",
+            "item_id": "x",
+            "sequence_number": 42
+        });
+        let event: ResponsesAPIStreamEvent =
+            serde_json::from_value(json).expect("unknown event type should not error");
+        assert!(matches!(event, ResponsesAPIStreamEvent::Unknown));
     }
 
     #[test]
