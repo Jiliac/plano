@@ -64,17 +64,23 @@ impl LlmProviders {
                 return Some(provider);
             }
 
-            // Try to find just the model name (for expanded wildcard entries)
-            if let Some(provider) = self.providers.get(model_name).cloned() {
-                return Some(provider);
-            }
-
-            // Fall back to wildcard match (e.g., "openai/*")
+            // An explicit provider prefix must win over a bare-model-name alias that
+            // happens to belong to a *different* provider's wildcard expansion (e.g.
+            // "gpt-5.6-luna" -> chatgpt inserted for backward compatibility must not
+            // hijack a request for "openai/gpt-5.6-luna"). So check the wildcard match
+            // for the requested prefix (e.g., "openai/*") before falling back to the
+            // provider-agnostic bare model name lookup.
             if let Some(wildcard_provider) = self.wildcard_providers.get(provider_prefix) {
                 // Create a new provider with the specific model from the slug
                 let mut specific_provider = (**wildcard_provider).clone();
                 specific_provider.model = Some(model_name.to_string());
                 return Some(Arc::new(specific_provider));
+            }
+
+            // Try to find just the model name (for expanded wildcard entries).
+            // Only reached when the prefix isn't a configured wildcard provider.
+            if let Some(provider) = self.providers.get(model_name).cloned() {
+                return Some(provider);
             }
         }
 
@@ -333,5 +339,49 @@ mod tests {
         assert!(llm_providers
             .wildcard_providers
             .contains_key("custom-provider"));
+    }
+
+    #[test]
+    fn test_explicit_provider_prefix_wins_over_bare_model_alias() {
+        // Regression test: a hint with an explicit provider prefix (e.g.
+        // "openai/gpt-5.6-luna") must resolve against that provider's wildcard,
+        // even when a bare-model-name alias for the *same* model name was
+        // inserted into `providers` during a different provider's wildcard
+        // expansion (e.g. "gpt-5.6-luna" -> chatgpt, since "gpt-5.6-luna" is
+        // only present in chatgpt's registry list, not openai's).
+        let providers = vec![
+            create_test_provider("chatgpt/*", Some("*".to_string())),
+            create_test_provider("openai/*", Some("*".to_string())),
+        ];
+        let llm_providers = LlmProviders::try_from(providers).unwrap();
+
+        // Sanity check: "gpt-5.6-luna" only exists in chatgpt's model registry,
+        // so the bare-model-name backward-compat alias should point at chatgpt
+        // (identified here via the provider's `name`, since the test helper
+        // always hardcodes `provider_interface`, so `to_provider_id()` can't
+        // distinguish chatgpt from openai in this test).
+        let bare_alias = llm_providers.providers.get("gpt-5.6-luna");
+        assert!(bare_alias.is_some());
+        assert_eq!(bare_alias.unwrap().name, "chatgpt/gpt-5.6-luna");
+
+        // An explicit "openai/..." prefix must win over the bare-model alias
+        // from chatgpt's wildcard expansion.
+        let result = llm_providers.get("openai/gpt-5.6-luna");
+        let provider = result.unwrap();
+        assert_eq!(provider.name, "openai/*");
+        assert_eq!(provider.model.as_deref(), Some("gpt-5.6-luna"));
+
+        // Unprefixed hint must keep resolving to chatgpt (backward compat).
+        let result = llm_providers.get("gpt-5.6-luna");
+        let provider = result.unwrap();
+        assert_eq!(provider.name, "chatgpt/gpt-5.6-luna");
+        assert_eq!(provider.model.as_deref(), Some("gpt-5.6-luna"));
+
+        // An existing exact-match case (model listed under its own expanded
+        // provider/model key) must still resolve as before.
+        let result = llm_providers.get("chatgpt/gpt-5.6-luna");
+        let provider = result.unwrap();
+        assert_eq!(provider.name, "chatgpt/gpt-5.6-luna");
+        assert_eq!(provider.model.as_deref(), Some("gpt-5.6-luna"));
     }
 }
