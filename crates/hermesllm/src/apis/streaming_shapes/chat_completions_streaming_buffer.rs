@@ -1,5 +1,7 @@
+use crate::apis::openai::FinishReason;
 use crate::apis::streaming_shapes::sse::{SseEvent, SseStreamBufferTrait};
 use crate::providers::streaming_response::ProviderStreamResponseType;
+use std::collections::HashMap;
 
 ///  OpenAI Chat Completions SSE Stream Buffer for when client and upstream APIs match.
 ///
@@ -21,6 +23,17 @@ pub struct OpenAIChatCompletionsStreamBuffer {
     /// Whether a `[DONE]` marker has already been emitted (from upstream or
     /// synthesized) — guards against double-emit.
     done_emitted: bool,
+
+    /// Whether any tool-call delta has been streamed. Lets `to_bytes`'s upstream
+    /// (Responses) rewrite a terminal `stop` into `tool_calls` when Codex reports
+    /// an empty `response.completed.output` after streaming function calls.
+    saw_tool_use: bool,
+
+    /// Maps a Responses `output_index` (as emitted on `tool_calls[].index`) to a
+    /// contiguous 0-based ordinal, so ChatCompletions clients see tool calls
+    /// numbered 0,1,2,… regardless of where they sit in the Responses output
+    /// array (which also counts reasoning / message items).
+    tool_call_indices: HashMap<u32, u32>,
 }
 
 impl Default for OpenAIChatCompletionsStreamBuffer {
@@ -35,6 +48,8 @@ impl OpenAIChatCompletionsStreamBuffer {
             buffered_events: Vec::new(),
             saw_finish_reason: false,
             done_emitted: false,
+            saw_tool_use: false,
+            tool_call_indices: HashMap::new(),
         }
     }
 
@@ -52,7 +67,7 @@ impl OpenAIChatCompletionsStreamBuffer {
 }
 
 impl SseStreamBufferTrait for OpenAIChatCompletionsStreamBuffer {
-    fn add_transformed_event(&mut self, event: SseEvent) {
+    fn add_transformed_event(&mut self, mut event: SseEvent) {
         // Skip ping messages
         if event.should_skip() {
             return;
@@ -71,13 +86,53 @@ impl SseStreamBufferTrait for OpenAIChatCompletionsStreamBuffer {
             self.done_emitted = true;
         }
 
-        // Track finish_reason so `to_bytes` can synthesize `[DONE]` for upstreams
-        // (Responses) that never send one.
+        // Normalize ChatCompletions chunks translated from a Responses upstream.
+        // Both fixups only ever apply to that leg (identity ChatCompletions
+        // upstreams already emit conformant chunks and never trip these branches).
         if let Some(ProviderStreamResponseType::ChatCompletionsStreamResponse(resp)) =
-            &event.provider_stream_response
+            event.provider_stream_response.as_mut()
         {
-            if resp.choices.iter().any(|c| c.finish_reason.is_some()) {
-                self.saw_finish_reason = true;
+            let mut changed = false;
+            for choice in resp.choices.iter_mut() {
+                // (1) Tool-call `index` must be a contiguous 0-based ordinal per
+                // tool. The Responses transform emits the upstream `output_index`,
+                // which also counts reasoning / message items (reasoning is item 0
+                // for Codex), so a lone tool call would otherwise arrive at
+                // index >= 1 and OpenAI accumulators would grow the list to
+                // index+1, inserting a phantom empty call at index 0.
+                if let Some(tool_calls) = choice.delta.tool_calls.as_mut() {
+                    for call in tool_calls.iter_mut() {
+                        let next = self.tool_call_indices.len() as u32;
+                        let ordinal = *self.tool_call_indices.entry(call.index).or_insert(next);
+                        if call.index != ordinal {
+                            call.index = ordinal;
+                            changed = true;
+                        }
+                        self.saw_tool_use = true;
+                    }
+                }
+
+                // (2) Rewrite finish_reason Stop -> ToolCalls when tool-call
+                // deltas were streamed but `response.completed.output` was empty
+                // (a Codex quirk the Anthropic leg guards against the same way):
+                // OpenAI clients gate tool execution on finish_reason ==
+                // "tool_calls", so a bare "stop" would silently drop the call.
+                if let Some(finish_reason) = choice.finish_reason.as_mut() {
+                    self.saw_finish_reason = true;
+                    if self.saw_tool_use && *finish_reason == FinishReason::Stop {
+                        *finish_reason = FinishReason::ToolCalls;
+                        changed = true;
+                    }
+                }
+            }
+
+            // Re-serialize the wire line only when a field was rewritten;
+            // `sse_transformed_lines` was rendered from the pre-mutation struct.
+            if changed {
+                event.sse_transformed_lines = format!(
+                    "data: {}\n\n",
+                    serde_json::to_string(resp).unwrap_or_default()
+                );
             }
         }
 
@@ -186,6 +241,103 @@ mod tests {
                 "exactly one [DONE] when split at offset {offset}. Output:\n{out}"
             );
         }
+    }
+
+    /// Codex numbers output items positionally: reasoning is item 0, so a lone
+    /// tool call lands at output_index 1, and `response.completed.output` can come
+    /// back empty. Both quirks are captured here.
+    const RESPONSES_TOOL_CALL_EMPTY_OUTPUT_STREAM: &str = concat!(
+        "event: response.output_item.added\n",
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"status\":\"in_progress\",\"call_id\":\"call_abc\",\"name\":\"get_weather\",\"arguments\":null},\"sequence_number\":0}\n\n",
+        "event: response.function_call_arguments.delta\n",
+        "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":1,\"item_id\":\"fc_1\",\"delta\":\"{\\\"city\\\":\\\"SF\\\"}\",\"sequence_number\":1}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"created_at\":1,\"status\":\"completed\",\"error\":null,\"incomplete_details\":null,\"model\":\"gpt-5.6\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15},\"parallel_tool_calls\":true,\"tools\":[],\"tool_choice\":\"auto\",\"temperature\":1.0,\"top_p\":1.0,\"metadata\":{}},\"sequence_number\":2}\n\n",
+    );
+
+    /// Two parallel tool calls at output_index 1 and 2 (reasoning is item 0). The
+    /// completed output carries both, so finish_reason is already tool_calls.
+    const RESPONSES_PARALLEL_TOOL_CALLS_STREAM: &str = concat!(
+        "event: response.output_item.added\n",
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"status\":\"in_progress\",\"call_id\":\"call_a\",\"name\":\"get_weather\",\"arguments\":null},\"sequence_number\":0}\n\n",
+        "event: response.function_call_arguments.delta\n",
+        "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":1,\"item_id\":\"fc_1\",\"delta\":\"{\\\"city\\\":\\\"SF\\\"}\",\"sequence_number\":1}\n\n",
+        "event: response.output_item.added\n",
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":2,\"item\":{\"type\":\"function_call\",\"id\":\"fc_2\",\"status\":\"in_progress\",\"call_id\":\"call_b\",\"name\":\"get_time\",\"arguments\":null},\"sequence_number\":2}\n\n",
+        "event: response.function_call_arguments.delta\n",
+        "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":2,\"item_id\":\"fc_2\",\"delta\":\"{\\\"tz\\\":\\\"PT\\\"}\",\"sequence_number\":3}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"created_at\":1,\"status\":\"completed\",\"error\":null,\"incomplete_details\":null,\"model\":\"gpt-5.6\",\"output\":[{\"type\":\"function_call\",\"id\":\"fc_1\",\"status\":\"completed\",\"call_id\":\"call_a\",\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"SF\\\"}\"},{\"type\":\"function_call\",\"id\":\"fc_2\",\"status\":\"completed\",\"call_id\":\"call_b\",\"name\":\"get_time\",\"arguments\":\"{\\\"tz\\\":\\\"PT\\\"}\"}],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15},\"parallel_tool_calls\":true,\"tools\":[],\"tool_choice\":\"auto\",\"temperature\":1.0,\"top_p\":1.0,\"metadata\":{}},\"sequence_number\":4}\n\n",
+    );
+
+    #[test]
+    fn tool_call_index_renumbered_and_empty_output_rewrites_finish_reason() {
+        let out = run(
+            &[RESPONSES_TOOL_CALL_EMPTY_OUTPUT_STREAM.as_bytes()],
+            SupportedAPIsFromClient::OpenAIChatCompletions(OpenAIApi::ChatCompletions),
+            SupportedUpstreamAPIs::OpenAIResponsesAPI(OpenAIApi::Responses),
+        );
+
+        // The tool call arrives at Responses output_index 1 (reasoning is item 0),
+        // but ChatCompletions clients treat tool_calls[].index positionally, so it
+        // must be renumbered to a 0-based ordinal.
+        assert!(
+            out.contains("\"index\":0"),
+            "tool_call index must be renumbered to 0. Output:\n{out}"
+        );
+        assert!(
+            !out.contains("\"index\":1"),
+            "raw output_index 1 must not leak to the wire. Output:\n{out}"
+        );
+        assert!(
+            out.contains("\"name\":\"get_weather\"") && out.contains("call_abc"),
+            "tool name and call id must stream through. Output:\n{out}"
+        );
+
+        // response.completed.output is empty, which maps to stop; the buffer must
+        // rewrite it to tool_calls so the client executes the streamed call.
+        assert!(
+            out.contains("\"finish_reason\":\"tool_calls\""),
+            "empty completed output must still yield finish_reason tool_calls. Output:\n{out}"
+        );
+        assert!(
+            !out.contains("\"finish_reason\":\"stop\""),
+            "stop must not leak after a streamed tool call. Output:\n{out}"
+        );
+        assert_eq!(
+            out.matches("data: [DONE]").count(),
+            1,
+            "exactly one synthesized [DONE]. Output:\n{out}"
+        );
+    }
+
+    #[test]
+    fn parallel_tool_calls_get_contiguous_zero_based_indices() {
+        let out = run(
+            &[RESPONSES_PARALLEL_TOOL_CALLS_STREAM.as_bytes()],
+            SupportedAPIsFromClient::OpenAIChatCompletions(OpenAIApi::ChatCompletions),
+            SupportedUpstreamAPIs::OpenAIResponsesAPI(OpenAIApi::Responses),
+        );
+
+        // output_index 1 -> ordinal 0, output_index 2 -> ordinal 1.
+        assert!(
+            out.contains("\"index\":0") && out.contains("\"index\":1"),
+            "tool calls must be numbered 0 and 1. Output:\n{out}"
+        );
+        assert!(
+            !out.contains("\"index\":2"),
+            "raw output_index 2 must not leak. Output:\n{out}"
+        );
+        // Both distinct tool calls survive.
+        assert!(
+            out.contains("call_a") && out.contains("call_b"),
+            "both tool call ids must stream through. Output:\n{out}"
+        );
+        // Completed output already lists both calls -> finish_reason tool_calls.
+        assert!(
+            out.contains("\"finish_reason\":\"tool_calls\""),
+            "finish_reason must be tool_calls. Output:\n{out}"
+        );
     }
 
     #[test]

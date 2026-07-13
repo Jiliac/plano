@@ -593,6 +593,9 @@ impl TryFrom<ResponsesAPIStreamEvent> for ChatCompletionsStreamResponse {
                     content: None,
                     refusal: None,
                     function_call: None,
+                    // Emits the raw Responses `output_index`; the ChatCompletions
+                    // stream buffer renumbers it to a contiguous 0-based tool
+                    // ordinal (reasoning/message items also consume output_index).
                     tool_calls: Some(vec![ToolCallDelta {
                         index: output_index.max(0) as u32,
                         id: Some(call_id),
@@ -620,6 +623,8 @@ impl TryFrom<ResponsesAPIStreamEvent> for ChatCompletionsStreamResponse {
                     content: None,
                     refusal: None,
                     function_call: None,
+                    // Raw Responses `output_index`; renumbered to a 0-based tool
+                    // ordinal by the ChatCompletions stream buffer (see above).
                     tool_calls: Some(vec![ToolCallDelta {
                         index: output_index.max(0) as u32,
                         id: None,
