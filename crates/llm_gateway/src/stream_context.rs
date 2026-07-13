@@ -58,6 +58,17 @@ pub struct StreamContext {
     sse_chunk_processor: Option<SseChunkProcessor>,
 }
 
+fn normalize_request_for_upstream(
+    request: &mut ProviderRequestType,
+    provider_id: ProviderId,
+    upstream: &SupportedUpstreamAPIs,
+    gateway_streaming_state: &mut bool,
+) -> Result<(), hermesllm::ProviderRequestError> {
+    request.normalize_for_upstream(provider_id, upstream)?;
+    *gateway_streaming_state = request.is_streaming();
+    Ok(())
+}
+
 impl StreamContext {
     pub fn new(
         metrics: Rc<Metrics>,
@@ -1072,9 +1083,12 @@ impl HttpContext for StreamContext {
 
                 match ProviderRequestType::try_from((deserialized_client_request, upstream)) {
                     Ok(mut request) => {
-                        if let Err(e) =
-                            request.normalize_for_upstream(self.get_provider_id(), upstream)
-                        {
+                        if let Err(e) = normalize_request_for_upstream(
+                            &mut request,
+                            self.get_provider_id(),
+                            upstream,
+                            &mut self.streaming_response,
+                        ) {
                             warn!(
                                 "request_id={}: normalize_for_upstream failed: {}",
                                 self.request_identifier(),
@@ -1306,7 +1320,39 @@ fn extract_client_credential(
 
 #[cfg(test)]
 mod tests {
-    use super::extract_client_credential;
+    use super::{extract_client_credential, normalize_request_for_upstream};
+    use hermesllm::apis::openai::OpenAIApi;
+    use hermesllm::clients::endpoints::SupportedUpstreamAPIs;
+    use hermesllm::{ProviderId, ProviderRequest, ProviderRequestType};
+
+    #[test]
+    fn chatgpt_omitted_anthropic_stream_refreshes_gateway_streaming_state() {
+        let client_request = ProviderRequestType::MessagesRequest(
+            serde_json::from_value(serde_json::json!({
+                "model": "claude-sonnet-4",
+                "messages": [{"role": "user", "content": "Hi"}],
+                "max_tokens": 100
+            }))
+            .expect("valid Anthropic Messages request"),
+        );
+        assert!(!client_request.is_streaming());
+
+        let mut gateway_streaming_state = client_request.is_streaming();
+        let upstream = SupportedUpstreamAPIs::OpenAIResponsesAPI(OpenAIApi::Responses);
+        let mut normalized_request =
+            ProviderRequestType::try_from((client_request, &upstream)).unwrap();
+
+        normalize_request_for_upstream(
+            &mut normalized_request,
+            ProviderId::ChatGPT,
+            &upstream,
+            &mut gateway_streaming_state,
+        )
+        .unwrap();
+
+        assert!(normalized_request.is_streaming());
+        assert!(gateway_streaming_state);
+    }
 
     #[test]
     fn authorization_bearer_strips_prefix() {
