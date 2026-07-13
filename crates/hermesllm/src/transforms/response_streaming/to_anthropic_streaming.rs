@@ -4,6 +4,10 @@ use crate::apis::anthropic::{
     MessagesStopReason, MessagesStreamEvent, MessagesStreamMessage, MessagesUsage,
 };
 use crate::apis::openai::{ChatCompletionsStreamResponse, ToolCallDelta};
+use crate::apis::openai_responses::{
+    IncompleteReason, OutputItem, ResponseStatus, ResponseUsage, ResponsesAPIResponse,
+    ResponsesAPIStreamEvent,
+};
 use crate::clients::TransformError;
 use serde_json::Value;
 
@@ -248,6 +252,181 @@ impl TryFrom<ConverseStreamEvent> for MessagesStreamEvent {
     }
 }
 
+/// Direct, stateless mapping from an OpenAI Responses API stream event to a
+/// single Anthropic Messages stream event.
+///
+/// Reasoning maps to Anthropic `thinking` blocks (with the encrypted reasoning
+/// payload surfaced as a `signature_delta`), text maps to `text` blocks, and
+/// function calls map to `tool_use` blocks. Lifecycle / no-op events collapse to
+/// `Ping` (which the `AnthropicMessagesStreamBuffer` drops). The Anthropic block
+/// `index` is the Responses `output_index`.
+///
+/// `MessageDelta` is emitted ONLY for `response.completed` — the buffer keys its
+/// synthesized `message_stop` on seeing a `MessageDelta`, so emitting one for any
+/// other event would close the stream prematurely.
+impl TryFrom<ResponsesAPIStreamEvent> for MessagesStreamEvent {
+    type Error = TransformError;
+
+    fn try_from(event: ResponsesAPIStreamEvent) -> Result<Self, Self::Error> {
+        match event {
+            // Output item added: opens a content block.
+            ResponsesAPIStreamEvent::ResponseOutputItemAdded {
+                output_index, item, ..
+            } => match item {
+                OutputItem::Reasoning { .. } => Ok(MessagesStreamEvent::ContentBlockStart {
+                    index: output_index.max(0) as u32,
+                    content_block: MessagesContentBlock::Thinking {
+                        thinking: String::new(),
+                        signature: None,
+                        cache_control: None,
+                    },
+                }),
+                OutputItem::Message { .. } => Ok(MessagesStreamEvent::ContentBlockStart {
+                    index: output_index.max(0) as u32,
+                    content_block: MessagesContentBlock::Text {
+                        text: String::new(),
+                        cache_control: None,
+                    },
+                }),
+                OutputItem::FunctionCall { call_id, name, .. } => {
+                    Ok(MessagesStreamEvent::ContentBlockStart {
+                        index: output_index.max(0) as u32,
+                        content_block: MessagesContentBlock::ToolUse {
+                            id: call_id,
+                            name: name.unwrap_or_default(),
+                            input: Value::Object(serde_json::Map::new()),
+                            cache_control: None,
+                        },
+                    })
+                }
+                // Other output item kinds are not surfaced as Anthropic blocks.
+                _ => Ok(MessagesStreamEvent::Ping),
+            },
+
+            // Reasoning deltas (summary or raw text) -> thinking delta.
+            ResponsesAPIStreamEvent::ResponseReasoningSummaryTextDelta {
+                output_index,
+                delta,
+                ..
+            }
+            | ResponsesAPIStreamEvent::ResponseReasoningTextDelta {
+                output_index,
+                delta,
+                ..
+            } => Ok(MessagesStreamEvent::ContentBlockDelta {
+                index: output_index.max(0) as u32,
+                delta: MessagesContentDelta::ThinkingDelta { thinking: delta },
+            }),
+
+            // Output text delta -> text delta.
+            ResponsesAPIStreamEvent::ResponseOutputTextDelta {
+                output_index,
+                delta,
+                ..
+            } => Ok(MessagesStreamEvent::ContentBlockDelta {
+                index: output_index.max(0) as u32,
+                delta: MessagesContentDelta::TextDelta { text: delta },
+            }),
+
+            // Function call argument deltas -> input_json delta.
+            ResponsesAPIStreamEvent::ResponseFunctionCallArgumentsDelta {
+                output_index,
+                delta,
+                ..
+            } => Ok(MessagesStreamEvent::ContentBlockDelta {
+                index: output_index.max(0) as u32,
+                delta: MessagesContentDelta::InputJsonDelta {
+                    partial_json: delta,
+                },
+            }),
+
+            // Output item done: only a reasoning item carrying an encrypted payload
+            // produces a signature delta; everything else is a no-op (the buffer
+            // synthesizes the matching content_block_stop). Non-reasoning /
+            // no-signature `output_item.done` events fall through to the catch-all.
+            ResponsesAPIStreamEvent::ResponseOutputItemDone {
+                output_index,
+                item:
+                    OutputItem::Reasoning {
+                        encrypted_content: Some(signature),
+                        ..
+                    },
+                ..
+            } => Ok(MessagesStreamEvent::ContentBlockDelta {
+                index: output_index.max(0) as u32,
+                delta: MessagesContentDelta::SignatureDelta { signature },
+            }),
+
+            // Terminal event: carries stop_reason + usage. MUST be the only source
+            // of MessageDelta.
+            ResponsesAPIStreamEvent::ResponseCompleted { response, .. } => {
+                Ok(MessagesStreamEvent::MessageDelta {
+                    delta: MessagesMessageDelta {
+                        stop_reason: responses_stop_reason(&response),
+                        stop_sequence: None,
+                    },
+                    usage: responses_usage_to_anthropic(response.usage.as_ref()),
+                })
+            }
+
+            // Lifecycle, content-part boundaries, reasoning-summary part/done,
+            // *.done text/reasoning events, arguments.done, unknown/unmodeled
+            // events, and all other kinds are no-ops on the Anthropic wire.
+            _ => Ok(MessagesStreamEvent::Ping),
+        }
+    }
+}
+
+/// Derive the Anthropic stop reason from a completed Responses API response.
+fn responses_stop_reason(response: &ResponsesAPIResponse) -> MessagesStopReason {
+    // A function call in the output means the model wants to invoke a tool.
+    if response
+        .output
+        .iter()
+        .any(|item| matches!(item, OutputItem::FunctionCall { .. }))
+    {
+        return MessagesStopReason::ToolUse;
+    }
+
+    // Truncated because the model hit its output token budget.
+    let hit_max_tokens = matches!(
+        &response.incomplete_details,
+        Some(details) if matches!(details.reason, IncompleteReason::MaxOutputTokens)
+    ) || (matches!(response.status, ResponseStatus::Incomplete)
+        && matches!(
+            &response.incomplete_details,
+            Some(details) if matches!(details.reason, IncompleteReason::MaxOutputTokens)
+        ));
+    if hit_max_tokens {
+        return MessagesStopReason::MaxTokens;
+    }
+
+    MessagesStopReason::EndTurn
+}
+
+/// Convert Responses API usage (signed i32 fields) to Anthropic usage (u32),
+/// clamping negatives to zero and mapping cached input tokens to the Anthropic
+/// cache-read counter.
+fn responses_usage_to_anthropic(usage: Option<&ResponseUsage>) -> MessagesUsage {
+    match usage {
+        Some(usage) => MessagesUsage {
+            input_tokens: usage.input_tokens.max(0) as u32,
+            output_tokens: usage.output_tokens.max(0) as u32,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: usage
+                .input_tokens_details
+                .as_ref()
+                .map(|details| details.cached_tokens.max(0) as u32),
+        },
+        None => MessagesUsage {
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: None,
+        },
+    }
+}
+
 /// Convert tool call deltas to Anthropic stream events
 fn convert_tool_call_deltas(
     tool_calls: Vec<ToolCallDelta>,
@@ -283,4 +462,327 @@ fn convert_tool_call_deltas(
 
     // Fallback to ping if no valid tool call found
     Ok(MessagesStreamEvent::Ping)
+}
+
+#[cfg(test)]
+mod responses_to_anthropic_tests {
+    use super::*;
+    use crate::apis::openai_responses::{OutputItem, OutputItemStatus, ResponsesAPIStreamEvent};
+
+    fn reasoning_item(encrypted: Option<&str>) -> OutputItem {
+        OutputItem::Reasoning {
+            id: "rs_1".to_string(),
+            summary: vec![],
+            content: vec![],
+            encrypted_content: encrypted.map(|s| s.to_string()),
+            status: Some(OutputItemStatus::Completed),
+        }
+    }
+
+    fn message_item() -> OutputItem {
+        OutputItem::Message {
+            id: "msg_1".to_string(),
+            status: OutputItemStatus::InProgress,
+            role: "assistant".to_string(),
+            content: vec![],
+        }
+    }
+
+    fn function_call_item() -> OutputItem {
+        OutputItem::FunctionCall {
+            id: "fc_1".to_string(),
+            status: OutputItemStatus::InProgress,
+            call_id: "call_abc".to_string(),
+            name: Some("get_weather".to_string()),
+            arguments: None,
+        }
+    }
+
+    /// Build a `response.completed` event with the given output/status/incomplete
+    /// details/usage JSON fragments.
+    fn completed_event(
+        output_json: &str,
+        status: &str,
+        incomplete_json: &str,
+        usage_json: &str,
+    ) -> ResponsesAPIStreamEvent {
+        let json = format!(
+            r#"{{"type":"response.completed","response":{{"id":"resp_1","object":"response","created_at":1,"status":"{status}","error":null,"incomplete_details":{incomplete_json},"model":"gpt-5.6","output":{output_json},"usage":{usage_json},"parallel_tool_calls":true,"tools":[],"tool_choice":"auto","temperature":1.0,"top_p":1.0,"metadata":{{}}}},"sequence_number":10}}"#
+        );
+        serde_json::from_str(&json).expect("valid response.completed json")
+    }
+
+    #[test]
+    fn reasoning_item_added_maps_to_thinking_block_start() {
+        let event = ResponsesAPIStreamEvent::ResponseOutputItemAdded {
+            output_index: 0,
+            item: reasoning_item(None),
+            sequence_number: 2,
+        };
+        let out: MessagesStreamEvent = event.try_into().unwrap();
+        match out {
+            MessagesStreamEvent::ContentBlockStart {
+                index,
+                content_block:
+                    MessagesContentBlock::Thinking {
+                        thinking,
+                        signature,
+                        ..
+                    },
+            } => {
+                assert_eq!(index, 0);
+                assert_eq!(thinking, "");
+                assert_eq!(signature, None);
+            }
+            other => panic!("expected thinking ContentBlockStart, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reasoning_summary_text_delta_maps_to_thinking_delta() {
+        let event = ResponsesAPIStreamEvent::ResponseReasoningSummaryTextDelta {
+            item_id: "rs_1".to_string(),
+            output_index: 0,
+            summary_index: 0,
+            delta: "pondering".to_string(),
+            sequence_number: 3,
+        };
+        let out: MessagesStreamEvent = event.try_into().unwrap();
+        match out {
+            MessagesStreamEvent::ContentBlockDelta {
+                index,
+                delta: MessagesContentDelta::ThinkingDelta { thinking },
+            } => {
+                assert_eq!(index, 0);
+                assert_eq!(thinking, "pondering");
+            }
+            other => panic!("expected ThinkingDelta, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reasoning_text_delta_maps_to_thinking_delta() {
+        let event = ResponsesAPIStreamEvent::ResponseReasoningTextDelta {
+            item_id: "rs_1".to_string(),
+            output_index: 0,
+            content_index: 0,
+            delta: "step".to_string(),
+            sequence_number: 3,
+        };
+        let out: MessagesStreamEvent = event.try_into().unwrap();
+        match out {
+            MessagesStreamEvent::ContentBlockDelta {
+                index,
+                delta: MessagesContentDelta::ThinkingDelta { thinking },
+            } => {
+                assert_eq!(index, 0);
+                assert_eq!(thinking, "step");
+            }
+            other => panic!("expected ThinkingDelta, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reasoning_item_done_with_encrypted_content_maps_to_signature_delta() {
+        let event = ResponsesAPIStreamEvent::ResponseOutputItemDone {
+            output_index: 0,
+            item: reasoning_item(Some("ZW5jcnlwdGVk")),
+            sequence_number: 3,
+        };
+        let out: MessagesStreamEvent = event.try_into().unwrap();
+        match out {
+            MessagesStreamEvent::ContentBlockDelta {
+                index,
+                delta: MessagesContentDelta::SignatureDelta { signature },
+            } => {
+                assert_eq!(index, 0);
+                assert_eq!(signature, "ZW5jcnlwdGVk");
+            }
+            other => panic!("expected SignatureDelta, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reasoning_item_done_without_encrypted_content_maps_to_ping() {
+        let event = ResponsesAPIStreamEvent::ResponseOutputItemDone {
+            output_index: 0,
+            item: reasoning_item(None),
+            sequence_number: 3,
+        };
+        let out: MessagesStreamEvent = event.try_into().unwrap();
+        assert!(matches!(out, MessagesStreamEvent::Ping));
+    }
+
+    #[test]
+    fn message_item_added_maps_to_text_block_start() {
+        let event = ResponsesAPIStreamEvent::ResponseOutputItemAdded {
+            output_index: 1,
+            item: message_item(),
+            sequence_number: 4,
+        };
+        let out: MessagesStreamEvent = event.try_into().unwrap();
+        match out {
+            MessagesStreamEvent::ContentBlockStart {
+                index,
+                content_block: MessagesContentBlock::Text { text, .. },
+            } => {
+                assert_eq!(index, 1);
+                assert_eq!(text, "");
+            }
+            other => panic!("expected text ContentBlockStart, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn output_text_delta_maps_to_text_delta() {
+        let event = ResponsesAPIStreamEvent::ResponseOutputTextDelta {
+            item_id: "msg_1".to_string(),
+            output_index: 1,
+            content_index: 0,
+            delta: "Hi".to_string(),
+            logprobs: vec![],
+            obfuscation: None,
+            sequence_number: 6,
+        };
+        let out: MessagesStreamEvent = event.try_into().unwrap();
+        match out {
+            MessagesStreamEvent::ContentBlockDelta {
+                index,
+                delta: MessagesContentDelta::TextDelta { text },
+            } => {
+                assert_eq!(index, 1);
+                assert_eq!(text, "Hi");
+            }
+            other => panic!("expected TextDelta, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn function_call_item_added_maps_to_tool_use_block_start() {
+        let event = ResponsesAPIStreamEvent::ResponseOutputItemAdded {
+            output_index: 2,
+            item: function_call_item(),
+            sequence_number: 4,
+        };
+        let out: MessagesStreamEvent = event.try_into().unwrap();
+        match out {
+            MessagesStreamEvent::ContentBlockStart {
+                index,
+                content_block:
+                    MessagesContentBlock::ToolUse {
+                        id, name, input, ..
+                    },
+            } => {
+                assert_eq!(index, 2);
+                assert_eq!(id, "call_abc");
+                assert_eq!(name, "get_weather");
+                assert_eq!(input, serde_json::json!({}));
+            }
+            other => panic!("expected tool_use ContentBlockStart, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn function_call_arguments_delta_maps_to_input_json_delta() {
+        let event = ResponsesAPIStreamEvent::ResponseFunctionCallArgumentsDelta {
+            output_index: 2,
+            item_id: "fc_1".to_string(),
+            delta: "{\"city\":".to_string(),
+            sequence_number: 5,
+            call_id: Some("call_abc".to_string()),
+            name: None,
+        };
+        let out: MessagesStreamEvent = event.try_into().unwrap();
+        match out {
+            MessagesStreamEvent::ContentBlockDelta {
+                index,
+                delta: MessagesContentDelta::InputJsonDelta { partial_json },
+            } => {
+                assert_eq!(index, 2);
+                assert_eq!(partial_json, "{\"city\":");
+            }
+            other => panic!("expected InputJsonDelta, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn function_call_arguments_done_maps_to_ping() {
+        let event = ResponsesAPIStreamEvent::ResponseFunctionCallArgumentsDone {
+            output_index: 2,
+            item_id: "fc_1".to_string(),
+            arguments: "{}".to_string(),
+            sequence_number: 6,
+        };
+        let out: MessagesStreamEvent = event.try_into().unwrap();
+        assert!(matches!(out, MessagesStreamEvent::Ping));
+    }
+
+    #[test]
+    fn completed_end_turn_maps_to_message_delta_with_usage() {
+        let event = completed_event(
+            "[]",
+            "completed",
+            "null",
+            r#"{"input_tokens":17,"input_tokens_details":{"cached_tokens":5},"output_tokens":16,"total_tokens":33}"#,
+        );
+        let out: MessagesStreamEvent = event.try_into().unwrap();
+        match out {
+            MessagesStreamEvent::MessageDelta { delta, usage } => {
+                assert_eq!(delta.stop_reason, MessagesStopReason::EndTurn);
+                assert_eq!(usage.input_tokens, 17);
+                assert_eq!(usage.output_tokens, 16);
+                assert_eq!(usage.cache_read_input_tokens, Some(5));
+            }
+            other => panic!("expected MessageDelta, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn completed_with_function_call_output_maps_to_tool_use_stop_reason() {
+        let output = r#"[{"type":"function_call","id":"fc_1","status":"completed","call_id":"call_abc","name":"get_weather","arguments":"{}"}]"#;
+        let event = completed_event(output, "completed", "null", "null");
+        let out: MessagesStreamEvent = event.try_into().unwrap();
+        match out {
+            MessagesStreamEvent::MessageDelta { delta, .. } => {
+                assert_eq!(delta.stop_reason, MessagesStopReason::ToolUse);
+            }
+            other => panic!("expected MessageDelta, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn completed_incomplete_max_tokens_maps_to_max_tokens_stop_reason() {
+        let event = completed_event(
+            "[]",
+            "incomplete",
+            r#"{"reason":"max_output_tokens"}"#,
+            "null",
+        );
+        let out: MessagesStreamEvent = event.try_into().unwrap();
+        match out {
+            MessagesStreamEvent::MessageDelta { delta, .. } => {
+                assert_eq!(delta.stop_reason, MessagesStopReason::MaxTokens);
+            }
+            other => panic!("expected MessageDelta, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn lifecycle_events_map_to_ping() {
+        let created: ResponsesAPIStreamEvent = serde_json::from_str(
+            r#"{"type":"response.content_part.added","item_id":"msg_1","output_index":1,"content_index":0,"part":{"type":"output_text","text":"","annotations":[],"logprobs":[]},"sequence_number":5}"#,
+        )
+        .unwrap();
+        let out: MessagesStreamEvent = created.try_into().unwrap();
+        assert!(matches!(out, MessagesStreamEvent::Ping));
+    }
+
+    #[test]
+    fn unknown_event_maps_to_ping() {
+        let unknown: ResponsesAPIStreamEvent =
+            serde_json::from_str(r#"{"type":"response.some_future_event","foo":1}"#).unwrap();
+        assert!(matches!(unknown, ResponsesAPIStreamEvent::Unknown));
+        let out: MessagesStreamEvent = unknown.try_into().unwrap();
+        assert!(matches!(out, MessagesStreamEvent::Ping));
+    }
 }

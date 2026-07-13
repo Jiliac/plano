@@ -35,11 +35,22 @@ pub struct AnthropicMessagesStreamBuffer {
     /// Track content block indices that have received ContentBlockStart events
     content_block_start_indices: HashSet<i32>,
 
-    /// Track if we need to inject ContentBlockStop before message_delta
-    needs_content_block_stop: bool,
+    /// Index of the currently-open content block (if any). A block stays open
+    /// until we see a `content_block_start` for a *different* index, or a
+    /// terminal `message_delta` / `message_stop`, at which point we inject the
+    /// matching `content_block_stop`. Replaces the previous single-block
+    /// `needs_content_block_stop` flag so multi-block streams (e.g. a thinking
+    /// block followed by a text block, from the Responses API) stay balanced.
+    open_block_index: Option<i32>,
 
     /// Track if we've seen a MessageDelta (so we need to send MessageStop at the end)
     seen_message_delta: bool,
+
+    /// Track whether a `tool_use` block was streamed. Some upstreams (Codex)
+    /// report an empty `response.completed.output`, which would otherwise map to
+    /// `end_turn`; if we actually streamed a tool call we rewrite the terminal
+    /// stop reason to `tool_use`.
+    saw_tool_use: bool,
 
     /// Model name to use when generating message_start events
     model: Option<String>,
@@ -58,8 +69,9 @@ impl AnthropicMessagesStreamBuffer {
             message_started: false,
             message_stopped: false,
             content_block_start_indices: HashSet::new(),
-            needs_content_block_stop: false,
+            open_block_index: None,
             seen_message_delta: false,
+            saw_tool_use: false,
             model: None,
         }
     }
@@ -134,10 +146,12 @@ impl AnthropicMessagesStreamBuffer {
         self.content_block_start_indices.insert(index);
     }
 
-    /// Helper to create and format a ContentBlockStart SSE event
-    fn create_content_block_start_event() -> SseEvent {
+    /// Helper to create and format a Text ContentBlockStart SSE event for the
+    /// given block index. Used for the injected-start path (a delta arrives with
+    /// no explicit start); explicit thinking/tool starts come from the transform.
+    fn create_content_block_start_event(index: i32) -> SseEvent {
         let content_block_start = MessagesStreamEvent::ContentBlockStart {
-            index: 0,
+            index: index.max(0) as u32,
             content_block: crate::apis::anthropic::MessagesContentBlock::Text {
                 text: String::new(),
                 cache_control: None,
@@ -151,6 +165,42 @@ impl AnthropicMessagesStreamBuffer {
             raw_line: sse_string.clone(),
             sse_transformed_lines: sse_string,
             provider_stream_response: None,
+        }
+    }
+
+    /// Build a `message_delta` SseEvent from an explicit stop reason and usage.
+    fn build_message_delta_event(
+        stop_reason: MessagesStopReason,
+        usage: MessagesUsage,
+    ) -> SseEvent {
+        let event = MessagesStreamEvent::MessageDelta {
+            delta: MessagesMessageDelta {
+                stop_reason,
+                stop_sequence: None,
+            },
+            usage,
+        };
+        let sse_string: String = event.clone().into();
+        SseEvent {
+            data: None,
+            event: Some("message_delta".to_string()),
+            raw_line: sse_string.clone(),
+            sse_transformed_lines: sse_string,
+            provider_stream_response: Some(ProviderStreamResponseType::MessagesStreamEvent(event)),
+        }
+    }
+
+    /// If a block is open at a different index than `next_index`, inject its
+    /// `content_block_stop` and clear the open-block tracker. This keeps
+    /// content_block_start/stop pairs balanced when the stream moves from one
+    /// block to the next (e.g. thinking -> text -> tool_use).
+    fn close_open_block_for_new_index(&mut self, next_index: i32) {
+        if let Some(open) = self.open_block_index {
+            if open != next_index {
+                let stop = AnthropicMessagesStreamBuffer::create_content_block_stop_event(open);
+                self.buffered_events.push(stop);
+                self.open_block_index = None;
+            }
         }
     }
 
@@ -184,9 +234,11 @@ impl AnthropicMessagesStreamBuffer {
         }
     }
 
-    /// Helper to create and format a ContentBlockStop SSE event
-    fn create_content_block_stop_event() -> SseEvent {
-        let content_block_stop = MessagesStreamEvent::ContentBlockStop { index: 0 };
+    /// Helper to create and format a ContentBlockStop SSE event for the given index
+    fn create_content_block_stop_event(index: i32) -> SseEvent {
+        let content_block_stop = MessagesStreamEvent::ContentBlockStop {
+            index: index.max(0) as u32,
+        };
         let sse_string: String = content_block_stop.into();
 
         SseEvent {
@@ -220,6 +272,26 @@ impl SseStreamBufferTrait for AnthropicMessagesStreamBuffer {
             }
         }
 
+        // Drop `Ping` events (lifecycle no-ops from upstreams such as the
+        // Responses API). Done after model extraction above so a lifecycle event
+        // that carries the model name (e.g. `response.created`) can still seed it.
+        if matches!(
+            &event.provider_stream_response,
+            Some(ProviderStreamResponseType::MessagesStreamEvent(
+                MessagesStreamEvent::Ping
+            ))
+        ) {
+            return;
+        }
+
+        // Drop upstream standalone `event: <type>` lines that carry no data
+        // payload (Responses upstreams emit one before every data line). For
+        // cross-API transforms the event name is already encoded in the
+        // transformed data frame, so a bare event line would be noise.
+        if event.is_event_only() && event.provider_stream_response.is_none() {
+            return;
+        }
+
         // Match directly on the provider response type to handle event processing
         // We match on a reference first to determine the type, then move the event
         match &event.provider_stream_response {
@@ -251,14 +323,28 @@ impl SseStreamBufferTrait for AnthropicMessagesStreamBuffer {
                         self.buffered_events.push(event);
                         self.message_started = true;
                     }
-                    MessagesStreamEvent::ContentBlockStart { index, .. } => {
+                    MessagesStreamEvent::ContentBlockStart {
+                        index,
+                        content_block,
+                    } => {
                         let index = *index as i32;
+                        // Remember whether this is a tool_use block before we move `event`.
+                        let is_tool_use = matches!(
+                            content_block,
+                            crate::apis::anthropic::MessagesContentBlock::ToolUse { .. }
+                        );
                         self.ensure_message_started();
 
-                        // Add the content_block_start event (from tool calls or other sources)
+                        // Close any block still open at a different index so pairs stay balanced.
+                        self.close_open_block_for_new_index(index);
+
+                        // Add the content_block_start event (thinking / text / tool_use).
                         self.buffered_events.push(event);
                         self.set_content_block_start_sent(index);
-                        self.needs_content_block_stop = true;
+                        self.open_block_index = Some(index);
+                        if is_tool_use {
+                            self.saw_tool_use = true;
+                        }
                     }
                     MessagesStreamEvent::ContentBlockDelta { index, .. } => {
                         let index = *index as i32;
@@ -266,30 +352,45 @@ impl SseStreamBufferTrait for AnthropicMessagesStreamBuffer {
 
                         // Check if ContentBlockStart was sent for this index
                         if !self.has_content_block_start_been_sent(index) {
-                            // Inject ContentBlockStart before delta
+                            // A delta arrived with no explicit start for this index.
+                            // Close any block open at a different index, then inject
+                            // a Text start (the injected-start path is Text-only).
+                            self.close_open_block_for_new_index(index);
                             let content_block_start =
-                                AnthropicMessagesStreamBuffer::create_content_block_start_event();
+                                AnthropicMessagesStreamBuffer::create_content_block_start_event(
+                                    index,
+                                );
                             self.buffered_events.push(content_block_start);
                             self.set_content_block_start_sent(index);
-                            self.needs_content_block_stop = true;
+                            self.open_block_index = Some(index);
                         }
 
                         // Content deltas are between ContentBlockStart and ContentBlockStop
                         self.buffered_events.push(event);
                     }
-                    MessagesStreamEvent::MessageDelta { usage, .. } => {
+                    MessagesStreamEvent::MessageDelta { delta, usage } => {
                         // `message_delta` is only meaningful inside an open message.
                         // Upstream can send it with no prior content (empty completion,
                         // content filter, etc.), so we must open a message first.
                         self.ensure_message_started();
 
-                        // Inject ContentBlockStop before message_delta
-                        if self.needs_content_block_stop {
+                        // Inject ContentBlockStop for the still-open block, if any.
+                        if let Some(open) = self.open_block_index.take() {
                             let content_block_stop =
-                                AnthropicMessagesStreamBuffer::create_content_block_stop_event();
+                                AnthropicMessagesStreamBuffer::create_content_block_stop_event(
+                                    open,
+                                );
                             self.buffered_events.push(content_block_stop);
-                            self.needs_content_block_stop = false;
                         }
+
+                        // If we streamed a tool_use block but upstream reports
+                        // `end_turn` (e.g. empty `response.completed.output`),
+                        // rewrite the terminal stop reason to `tool_use`.
+                        let mut stop_reason = delta.stop_reason.clone();
+                        if stop_reason == MessagesStopReason::EndTurn && self.saw_tool_use {
+                            stop_reason = MessagesStopReason::ToolUse;
+                        }
+                        let usage = usage.clone();
 
                         // Check if the last event was also a MessageDelta - if so, merge them
                         // This handles Bedrock's split of stop_reason (MessageStop) and usage (Metadata)
@@ -302,7 +403,7 @@ impl SseStreamBufferTrait for AnthropicMessagesStreamBuffer {
                             {
                                 // Merge: take stop_reason from first, usage from second (if non-zero)
                                 if usage.input_tokens > 0 || usage.output_tokens > 0 {
-                                    *last_usage = usage.clone();
+                                    *last_usage = usage;
                                 }
                                 // Mark that we've seen MessageDelta (need to send MessageStop later)
                                 self.seen_message_delta = true;
@@ -311,15 +412,25 @@ impl SseStreamBufferTrait for AnthropicMessagesStreamBuffer {
                             }
                         }
 
-                        // No previous MessageDelta to merge with, add this one
-                        self.buffered_events.push(event);
+                        // No previous MessageDelta to merge with. Push a freshly
+                        // built event so any stop_reason rewrite is reflected on the wire.
+                        self.buffered_events.push(
+                            AnthropicMessagesStreamBuffer::build_message_delta_event(
+                                stop_reason,
+                                usage,
+                            ),
+                        );
                         self.seen_message_delta = true;
                     }
-                    MessagesStreamEvent::ContentBlockStop { .. } => {
+                    MessagesStreamEvent::ContentBlockStop { index } => {
                         // ContentBlockStop received from upstream (e.g., Bedrock)
+                        let index = *index as i32;
                         self.ensure_message_started();
-                        // Clear the flag so we don't inject another one
-                        self.needs_content_block_stop = false;
+                        // Upstream closed the block itself; clear tracking so we
+                        // don't inject a duplicate stop for it later.
+                        if self.open_block_index == Some(index) {
+                            self.open_block_index = None;
+                        }
                         self.buffered_events.push(event);
                     }
                     MessagesStreamEvent::MessageStop => {
@@ -331,11 +442,12 @@ impl SseStreamBufferTrait for AnthropicMessagesStreamBuffer {
                         // is missing to keep the client's state machine consistent.
                         self.ensure_message_started();
 
-                        if self.needs_content_block_stop {
+                        if let Some(open) = self.open_block_index.take() {
                             let content_block_stop =
-                                AnthropicMessagesStreamBuffer::create_content_block_stop_event();
+                                AnthropicMessagesStreamBuffer::create_content_block_stop_event(
+                                    open,
+                                );
                             self.buffered_events.push(content_block_stop);
-                            self.needs_content_block_stop = false;
                         }
 
                         // If no message_delta has been emitted yet (empty/filtered upstream
@@ -346,11 +458,13 @@ impl SseStreamBufferTrait for AnthropicMessagesStreamBuffer {
                             if self.content_block_start_indices.is_empty() {
                                 let content_block_start =
                                     AnthropicMessagesStreamBuffer::create_content_block_start_event(
+                                        0,
                                     );
                                 self.buffered_events.push(content_block_start);
                                 self.set_content_block_start_sent(0);
                                 let content_block_stop =
                                     AnthropicMessagesStreamBuffer::create_content_block_stop_event(
+                                        0,
                                     );
                                 self.buffered_events.push(content_block_stop);
                             }
@@ -866,5 +980,240 @@ data: [DONE]"#;
             tail.is_empty(),
             "No bytes should be emitted after message_stop, got: {tail:?}"
         );
+    }
+
+    // ========================================================================
+    // Responses API upstream -> Anthropic Messages client
+    // ========================================================================
+
+    use crate::apis::streaming_shapes::sse_chunk_processor::{
+        SseChunkProcessor, GPT56_RESPONSES_STREAM,
+    };
+    use crate::providers::streaming_response::ProviderStreamResponseType;
+
+    /// Feed raw Responses-API SSE `chunks` through the real chunk processor +
+    /// AnthropicMessagesStreamBuffer and return the concatenated wire output.
+    fn run_responses_to_anthropic(chunks: &[&[u8]]) -> String {
+        let client_api = SupportedAPIsFromClient::AnthropicMessagesAPI(AnthropicApi::Messages);
+        let upstream_api = SupportedUpstreamAPIs::OpenAIResponsesAPI(OpenAIApi::Responses);
+        let mut processor = SseChunkProcessor::new();
+        let mut buffer = AnthropicMessagesStreamBuffer::new();
+        let mut out = String::new();
+        for chunk in chunks {
+            let events = processor
+                .process_chunk(chunk, &client_api, &upstream_api)
+                .expect("chunk processing should not fail");
+            for event in events {
+                buffer.add_transformed_event(event);
+            }
+            out.push_str(&String::from_utf8(buffer.to_bytes()).unwrap());
+        }
+        out
+    }
+
+    /// Synthetic Responses SSE stream with a single function_call item.
+    const RESPONSES_TOOL_CALL_STREAM: &str = concat!(
+        "event: response.output_item.added\n",
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"status\":\"in_progress\",\"call_id\":\"call_abc\",\"name\":\"get_weather\",\"arguments\":null},\"sequence_number\":0}\n\n",
+        "event: response.function_call_arguments.delta\n",
+        "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"item_id\":\"fc_1\",\"delta\":\"{\\\"city\\\":\\\"SF\\\"}\",\"sequence_number\":1}\n\n",
+        "event: response.function_call_arguments.done\n",
+        "data: {\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"item_id\":\"fc_1\",\"arguments\":\"{\\\"city\\\":\\\"SF\\\"}\",\"sequence_number\":2}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"created_at\":1,\"status\":\"completed\",\"error\":null,\"incomplete_details\":null,\"model\":\"gpt-5.6\",\"output\":[{\"type\":\"function_call\",\"id\":\"fc_1\",\"status\":\"completed\",\"call_id\":\"call_abc\",\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"SF\\\"}\"}],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15},\"parallel_tool_calls\":true,\"tools\":[],\"tool_choice\":\"auto\",\"temperature\":1.0,\"top_p\":1.0,\"metadata\":{}},\"sequence_number\":3}\n\n",
+    );
+
+    #[test]
+    fn responses_stream_produces_balanced_anthropic_ladder() {
+        let out = run_responses_to_anthropic(&[GPT56_RESPONSES_STREAM.as_bytes()]);
+
+        // Exactly one message_start / message_delta / message_stop.
+        assert_eq!(
+            out.matches("event: message_start").count(),
+            1,
+            "one message_start. Output:\n{out}"
+        );
+        assert_eq!(
+            out.matches("event: message_delta").count(),
+            1,
+            "one message_delta. Output:\n{out}"
+        );
+        assert_eq!(
+            out.matches("event: message_stop").count(),
+            1,
+            "exactly one message_stop. Output:\n{out}"
+        );
+
+        // Terminal usage carried through from response.completed (17 in / 16 out).
+        assert!(
+            out.contains("\"input_tokens\":17"),
+            "message_delta must carry input usage 17. Output:\n{out}"
+        );
+        assert!(
+            out.contains("\"output_tokens\":16"),
+            "message_delta must carry output usage 16. Output:\n{out}"
+        );
+
+        // A thinking block (from the reasoning item) and a text block ("Hi").
+        assert!(
+            out.contains("\"type\":\"thinking\""),
+            "must open a thinking block. Output:\n{out}"
+        );
+        assert!(
+            out.contains("\"type\":\"text_delta\",\"text\":\"Hi\"")
+                || out.contains("\"text\":\"Hi\""),
+            "must stream text 'Hi'. Output:\n{out}"
+        );
+
+        // Balanced content_block_start / content_block_stop pairs.
+        let starts = out.matches("event: content_block_start").count();
+        let stops = out.matches("event: content_block_stop").count();
+        assert_eq!(
+            starts, stops,
+            "content_block_start/stop must be balanced ({starts} vs {stops}). Output:\n{out}"
+        );
+        assert_eq!(
+            starts, 2,
+            "expected two blocks (thinking + text). Output:\n{out}"
+        );
+
+        // No stray ping / upstream event lines leaked onto the Anthropic wire.
+        assert!(
+            !out.contains("event: ping"),
+            "pings must be dropped. Output:\n{out}"
+        );
+        assert!(
+            !out.contains("event: response."),
+            "upstream event lines must be dropped. Output:\n{out}"
+        );
+
+        // Ordering: start < thinking < message_delta < message_stop.
+        let p_start = out.find("event: message_start").unwrap();
+        let p_thinking = out.find("\"type\":\"thinking\"").unwrap();
+        let p_delta = out.find("event: message_delta").unwrap();
+        let p_stop = out.find("event: message_stop").unwrap();
+        assert!(
+            p_start < p_thinking && p_thinking < p_delta && p_delta < p_stop,
+            "bad ordering. Output:\n{out}"
+        );
+    }
+
+    #[test]
+    fn responses_tool_call_stream_produces_tool_use_block() {
+        let out = run_responses_to_anthropic(&[RESPONSES_TOOL_CALL_STREAM.as_bytes()]);
+
+        assert!(
+            out.contains("\"type\":\"tool_use\""),
+            "must open a tool_use block. Output:\n{out}"
+        );
+        assert!(
+            out.contains("\"name\":\"get_weather\""),
+            "tool block must carry the function name. Output:\n{out}"
+        );
+        assert!(
+            out.contains("\"id\":\"call_abc\""),
+            "tool block must carry the call id. Output:\n{out}"
+        );
+        assert!(
+            out.contains("\"type\":\"input_json_delta\""),
+            "must stream tool arguments as input_json_delta. Output:\n{out}"
+        );
+        assert!(
+            out.contains("\"stop_reason\":\"tool_use\""),
+            "stop_reason must be tool_use. Output:\n{out}"
+        );
+        assert_eq!(
+            out.matches("event: message_stop").count(),
+            1,
+            "exactly one message_stop. Output:\n{out}"
+        );
+        let starts = out.matches("event: content_block_start").count();
+        let stops = out.matches("event: content_block_stop").count();
+        assert_eq!(starts, stops, "balanced blocks. Output:\n{out}");
+    }
+
+    /// Directly exercise the auto-close-across-indices behaviour: an open block
+    /// at index 0 must be closed before a start for index 1 is emitted.
+    #[test]
+    fn content_block_start_for_new_index_closes_prior_block() {
+        fn anthropic_event(evt: MessagesStreamEvent) -> SseEvent {
+            let sse: String = evt.clone().into();
+            SseEvent {
+                data: None,
+                event: None,
+                raw_line: sse.clone(),
+                sse_transformed_lines: sse,
+                provider_stream_response: Some(ProviderStreamResponseType::MessagesStreamEvent(
+                    evt,
+                )),
+            }
+        }
+
+        let mut buffer = AnthropicMessagesStreamBuffer::new();
+        buffer.add_transformed_event(anthropic_event(MessagesStreamEvent::ContentBlockStart {
+            index: 0,
+            content_block: crate::apis::anthropic::MessagesContentBlock::Thinking {
+                thinking: String::new(),
+                signature: None,
+                cache_control: None,
+            },
+        }));
+        buffer.add_transformed_event(anthropic_event(MessagesStreamEvent::ContentBlockStart {
+            index: 1,
+            content_block: crate::apis::anthropic::MessagesContentBlock::Text {
+                text: String::new(),
+                cache_control: None,
+            },
+        }));
+        let out = String::from_utf8(buffer.to_bytes()).unwrap();
+
+        let stop0 = out
+            .find("event: content_block_stop")
+            .expect("a content_block_stop must be injected");
+        // The second content_block_start (index 1) must appear after the injected stop(0).
+        let start1 = out
+            .match_indices("event: content_block_start")
+            .nth(1)
+            .expect("two content_block_start events")
+            .0;
+        assert!(
+            stop0 < start1,
+            "content_block_stop(0) must be injected before content_block_start(1). Output:\n{out}"
+        );
+        assert!(
+            out.contains("\"index\":0") && out.contains("\"index\":1"),
+            "both block indices present. Output:\n{out}"
+        );
+    }
+
+    /// Replace the randomly-generated `msg_<uuid>` id in `message_start` with a
+    /// fixed placeholder so two independent runs can be compared byte-for-byte.
+    /// The id is the only non-deterministic part of the wire output.
+    fn normalize_msg_id(s: &str) -> String {
+        let needle = "\"id\":\"msg_";
+        let mut result = s.to_string();
+        if let Some(pos) = result.find(needle) {
+            let id_start = pos + needle.len();
+            // uuid v4 with dashes stripped = 32 hex chars.
+            result.replace_range(id_start..id_start + 32, "0".repeat(32).as_str());
+        }
+        result
+    }
+
+    #[test]
+    fn responses_stream_replay_is_stable_across_chunk_boundaries() {
+        let whole = normalize_msg_id(&run_responses_to_anthropic(&[
+            GPT56_RESPONSES_STREAM.as_bytes()
+        ]));
+        let bytes = GPT56_RESPONSES_STREAM.as_bytes();
+
+        for offset in (64..bytes.len()).step_by(64) {
+            let (a, b) = bytes.split_at(offset);
+            let split = normalize_msg_id(&run_responses_to_anthropic(&[a, b]));
+            assert_eq!(
+                split, whole,
+                "output must be identical when split at offset {offset}"
+            );
+        }
     }
 }

@@ -3,10 +3,13 @@ use crate::apis::anthropic::{
     MessagesContentBlock, MessagesContentDelta, MessagesStopReason, MessagesStreamEvent,
 };
 use crate::apis::openai::{
-    ChatCompletionsStreamResponse, FinishReason, FunctionCallDelta, MessageDelta, Role,
-    StreamChoice, ToolCallDelta, Usage,
+    ChatCompletionsStreamResponse, CompletionTokensDetails, FinishReason, FunctionCallDelta,
+    MessageDelta, PromptTokensDetails, Role, StreamChoice, ToolCallDelta, Usage,
 };
-use crate::apis::openai_responses::ResponsesAPIStreamEvent;
+use crate::apis::openai_responses::{
+    IncompleteReason, OutputItem, ResponseStatus, ResponseUsage, ResponsesAPIResponse,
+    ResponsesAPIStreamEvent,
+};
 
 use crate::clients::TransformError;
 use crate::transforms::lib::*;
@@ -543,5 +546,166 @@ impl TryFrom<ChatCompletionsStreamResponse> for ResponsesAPIStreamEvent {
         Err(TransformError::UnsupportedConversion(
             "Empty or keep-alive chunk with no convertible content".to_string(),
         ))
+    }
+}
+
+/// Direct, stateless mapping from an OpenAI Responses API stream event to an
+/// OpenAI ChatCompletions stream chunk.
+///
+/// Text and tool-call events map to their ChatCompletions equivalents;
+/// `response.completed` becomes the final chunk carrying `finish_reason` and
+/// usage. Reasoning is dropped (ChatCompletions has no reasoning surface).
+/// Lifecycle / reasoning / unknown events have no ChatCompletions representation
+/// and return `Err` so the SSE processor skips them (the codebase's "skip"
+/// signal for stream transforms).
+impl TryFrom<ResponsesAPIStreamEvent> for ChatCompletionsStreamResponse {
+    type Error = TransformError;
+
+    fn try_from(event: ResponsesAPIStreamEvent) -> Result<Self, TransformError> {
+        match event {
+            // Incremental assistant text.
+            ResponsesAPIStreamEvent::ResponseOutputTextDelta { delta, .. } => {
+                Ok(create_openai_chunk(
+                    "stream",
+                    "unknown",
+                    MessageDelta {
+                        role: None,
+                        content: Some(delta),
+                        refusal: None,
+                        function_call: None,
+                        tool_calls: None,
+                    },
+                    None,
+                    None,
+                ))
+            }
+
+            // Tool call opened: emit id + name with empty arguments.
+            ResponsesAPIStreamEvent::ResponseOutputItemAdded {
+                output_index,
+                item: OutputItem::FunctionCall { call_id, name, .. },
+                ..
+            } => Ok(create_openai_chunk(
+                "stream",
+                "unknown",
+                MessageDelta {
+                    role: None,
+                    content: None,
+                    refusal: None,
+                    function_call: None,
+                    tool_calls: Some(vec![ToolCallDelta {
+                        index: output_index.max(0) as u32,
+                        id: Some(call_id),
+                        call_type: Some("function".to_string()),
+                        function: Some(FunctionCallDelta {
+                            name,
+                            arguments: Some(String::new()),
+                        }),
+                    }]),
+                },
+                None,
+                None,
+            )),
+
+            // Incremental tool call arguments.
+            ResponsesAPIStreamEvent::ResponseFunctionCallArgumentsDelta {
+                output_index,
+                delta,
+                ..
+            } => Ok(create_openai_chunk(
+                "stream",
+                "unknown",
+                MessageDelta {
+                    role: None,
+                    content: None,
+                    refusal: None,
+                    function_call: None,
+                    tool_calls: Some(vec![ToolCallDelta {
+                        index: output_index.max(0) as u32,
+                        id: None,
+                        call_type: None,
+                        function: Some(FunctionCallDelta {
+                            name: None,
+                            arguments: Some(delta),
+                        }),
+                    }]),
+                },
+                None,
+                None,
+            )),
+
+            // Terminal event: final chunk with finish_reason + usage.
+            ResponsesAPIStreamEvent::ResponseCompleted { response, .. } => {
+                let finish_reason = responses_finish_reason(&response);
+                let usage = responses_usage_to_openai(response.usage.as_ref());
+                Ok(create_openai_chunk(
+                    "stream",
+                    &response.model,
+                    MessageDelta {
+                        role: None,
+                        content: None,
+                        refusal: None,
+                        function_call: None,
+                        tool_calls: None,
+                    },
+                    Some(finish_reason),
+                    Some(usage),
+                ))
+            }
+
+            // Reasoning, lifecycle, content-part boundaries, unknown events: no
+            // ChatCompletions representation. Skip via Err (matches the empty /
+            // keep-alive handling above).
+            _ => Err(TransformError::UnsupportedConversion(
+                "Responses event has no ChatCompletions representation".to_string(),
+            )),
+        }
+    }
+}
+
+/// Derive the ChatCompletions finish reason from a completed Responses response.
+fn responses_finish_reason(response: &ResponsesAPIResponse) -> FinishReason {
+    if response
+        .output
+        .iter()
+        .any(|item| matches!(item, OutputItem::FunctionCall { .. }))
+    {
+        return FinishReason::ToolCalls;
+    }
+
+    let hit_max_tokens = matches!(
+        &response.incomplete_details,
+        Some(details) if matches!(details.reason, IncompleteReason::MaxOutputTokens)
+    ) || matches!(response.status, ResponseStatus::Incomplete);
+    if hit_max_tokens {
+        return FinishReason::Length;
+    }
+
+    FinishReason::Stop
+}
+
+/// Convert Responses API usage (signed i32 fields) to ChatCompletions usage (u32).
+fn responses_usage_to_openai(usage: Option<&ResponseUsage>) -> Usage {
+    match usage {
+        Some(usage) => Usage {
+            prompt_tokens: usage.input_tokens.max(0) as u32,
+            completion_tokens: usage.output_tokens.max(0) as u32,
+            total_tokens: usage.total_tokens.max(0) as u32,
+            prompt_tokens_details: usage.input_tokens_details.as_ref().map(|details| {
+                PromptTokensDetails {
+                    cached_tokens: Some(details.cached_tokens.max(0) as u32),
+                    audio_tokens: None,
+                }
+            }),
+            completion_tokens_details: usage.output_tokens_details.as_ref().map(|details| {
+                CompletionTokensDetails {
+                    reasoning_tokens: Some(details.reasoning_tokens.max(0) as u32),
+                    audio_tokens: None,
+                    accepted_prediction_tokens: None,
+                    rejected_prediction_tokens: None,
+                }
+            }),
+        },
+        None => Usage::default(),
     }
 }

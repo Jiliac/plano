@@ -243,6 +243,28 @@ impl TryFrom<(&[u8], &SupportedAPIsFromClient, &SupportedUpstreamAPIs)>
                 let resp = serde_json::from_slice(bytes)?;
                 Ok(ProviderStreamResponseType::ResponseAPIStreamEvent(resp))
             }
+            (
+                SupportedUpstreamAPIs::OpenAIResponsesAPI(_),
+                SupportedAPIsFromClient::AnthropicMessagesAPI(_),
+            ) => {
+                // Direct: Responses -> Anthropic Messages (reasoning -> thinking).
+                let responses_resp: ResponsesAPIStreamEvent = serde_json::from_slice(bytes)?;
+                let anthropic_resp = responses_resp.try_into()?;
+                Ok(ProviderStreamResponseType::MessagesStreamEvent(
+                    anthropic_resp,
+                ))
+            }
+            (
+                SupportedUpstreamAPIs::OpenAIResponsesAPI(_),
+                SupportedAPIsFromClient::OpenAIChatCompletions(_),
+            ) => {
+                // Direct: Responses -> ChatCompletions (reasoning dropped).
+                let responses_resp: ResponsesAPIStreamEvent = serde_json::from_slice(bytes)?;
+                let openai_resp = responses_resp.try_into()?;
+                Ok(ProviderStreamResponseType::ChatCompletionsStreamResponse(
+                    openai_resp,
+                ))
+            }
             // Anthropic upstream
             (
                 SupportedUpstreamAPIs::AnthropicMessagesAPI(_),
