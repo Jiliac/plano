@@ -101,8 +101,10 @@ pub struct ResponsesAPIRequest {
     /// Text output format configuration
     pub text: Option<TextConfig>,
 
-    /// Reasoning effort level
-    pub reasoning_effort: Option<ReasoningEffort>,
+    /// Reasoning configuration (nested `{"effort": ..., "summary": ...}` object).
+    /// The Codex Responses backend requires this nested shape and rejects a
+    /// top-level `reasoning_effort` field with a 400.
+    pub reasoning: Option<Reasoning>,
 
     /// Truncation strategy
     pub truncation: Option<String>,
@@ -372,10 +374,17 @@ pub enum TextFormat {
     JsonSchema { json_schema: serde_json::Value },
 }
 
-/// Reasoning effort levels
+/// Reasoning effort levels.
+///
+/// `None` and `Minimal` are part of the OpenAI Responses spec and appear in live
+/// Codex payloads (e.g. gpt-5.4 echoes `"reasoning":{"effort":"none",...}` in its
+/// terminal `response.completed`). They must deserialize or the whole event is
+/// silently dropped, truncating the stream.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReasoningEffort {
+    None,
+    Minimal,
     Low,
     Medium,
     High,

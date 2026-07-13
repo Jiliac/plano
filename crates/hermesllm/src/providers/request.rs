@@ -170,7 +170,7 @@ impl ProviderRequestType {
 
                 // Ensure encrypted reasoning content is requested whenever the request carries
                 // reasoning (either replayed reasoning items or a reasoning effort setting).
-                let has_reasoning = req.reasoning_effort.is_some()
+                let has_reasoning = req.reasoning.is_some()
                     || matches!(&req.input, InputParam::Items(items)
                         if items.iter().any(|item| matches!(item, InputItem::Reasoning { .. })));
                 if has_reasoning {
@@ -881,7 +881,7 @@ mod tests {
             modalities: None,
             user: None,
             store: None,
-            reasoning_effort: None,
+            reasoning: None,
             include: None,
             audio: None,
             text: None,
@@ -1096,7 +1096,7 @@ mod tests {
             modalities: None,
             audio: None,
             text: None,
-            reasoning_effort: None,
+            reasoning: None,
             truncation: Some("auto".to_string()),
             user: None,
             max_tool_calls: None,
@@ -1176,7 +1176,7 @@ mod tests {
             modalities: None,
             audio: None,
             text: None,
-            reasoning_effort: None,
+            reasoning: None,
             truncation: None,
             user: Some("{\"session_id\":\"abc\"}".to_string()),
             max_tool_calls: None,
@@ -1233,7 +1233,7 @@ mod tests {
             modalities: None,
             user: None,
             store: None,
-            reasoning_effort: None,
+            reasoning: None,
             include: None,
             audio: None,
             text: None,
@@ -1288,7 +1288,7 @@ mod tests {
             modalities: None,
             user: None,
             store: None,
-            reasoning_effort: None,
+            reasoning: None,
             include: None,
             audio: None,
             text: None,
@@ -1507,7 +1507,7 @@ mod tests {
             modalities: None,
             user: None,
             store: None,
-            reasoning_effort: None,
+            reasoning: None,
             include: None,
             audio: None,
             text: None,

@@ -16,7 +16,7 @@ use crate::apis::openai::{
 
 use crate::apis::openai_responses::{
     InputContent, InputItem, InputMessage, InputParam, MessageContent as ResponsesMessageContent,
-    MessageRole, Modality, NamedFunction, ReasoningEffort, ResponseStreamOptions,
+    MessageRole, Modality, NamedFunction, Reasoning, ReasoningEffort, ResponseStreamOptions,
     ResponsesAPIRequest, Tool as ResponsesTool, ToolChoice as ResponsesToolChoice,
 };
 use crate::clients::TransformError;
@@ -677,11 +677,16 @@ impl TryFrom<ResponsesAPIRequest> for ChatCompletionsRequest {
                 .map(|opts| crate::apis::openai::StreamOptions {
                     include_usage: opts.include_usage,
                 }),
-            reasoning_effort: req.reasoning_effort.map(|effort| match effort {
-                ReasoningEffort::Low => "low".to_string(),
-                ReasoningEffort::Medium => "medium".to_string(),
-                ReasoningEffort::High => "high".to_string(),
-            }),
+            reasoning_effort: req
+                .reasoning
+                .and_then(|r| r.effort)
+                .map(|effort| match effort {
+                    ReasoningEffort::None => "none".to_string(),
+                    ReasoningEffort::Minimal => "minimal".to_string(),
+                    ReasoningEffort::Low => "low".to_string(),
+                    ReasoningEffort::Medium => "medium".to_string(),
+                    ReasoningEffort::High => "high".to_string(),
+                }),
             tools,
             tool_choice: req.tool_choice.map(|choice| {
                 match choice {
@@ -797,14 +802,21 @@ impl TryFrom<ChatCompletionsRequest> for ResponsesAPIRequest {
             },
         });
 
-        let reasoning_effort = req
+        // ChatCompletions `reasoning_effort` (string) -> nested Responses reasoning object.
+        let reasoning = req
             .reasoning_effort
             .as_deref()
             .and_then(|effort| match effort {
+                "none" => Some(ReasoningEffort::None),
+                "minimal" => Some(ReasoningEffort::Minimal),
                 "low" => Some(ReasoningEffort::Low),
                 "medium" => Some(ReasoningEffort::Medium),
                 "high" => Some(ReasoningEffort::High),
                 _ => None,
+            })
+            .map(|effort| Reasoning {
+                effort: Some(effort),
+                summary: None,
             });
 
         // Prefer max_completion_tokens, fall back to the deprecated max_tokens.
@@ -835,7 +847,7 @@ impl TryFrom<ChatCompletionsRequest> for ResponsesAPIRequest {
             modalities: None,
             audio: None,
             text: None,
-            reasoning_effort,
+            reasoning,
             truncation: None,
             user: req.user,
             max_tool_calls: None,
@@ -1416,7 +1428,7 @@ mod tests {
             modalities: None,
             audio: None,
             text: None,
-            reasoning_effort: None,
+            reasoning: None,
             truncation: None,
             user: None,
             max_tool_calls: None,
@@ -1472,7 +1484,7 @@ mod tests {
             modalities: None,
             audio: None,
             text: None,
-            reasoning_effort: None,
+            reasoning: None,
             truncation: None,
             user: None,
             max_tool_calls: None,
@@ -1526,7 +1538,7 @@ mod tests {
             modalities: None,
             audio: None,
             text: None,
-            reasoning_effort: None,
+            reasoning: None,
             truncation: None,
             user: None,
             max_tool_calls: None,
@@ -1588,7 +1600,7 @@ mod tests {
             modalities: None,
             audio: None,
             text: None,
-            reasoning_effort: None,
+            reasoning: None,
             truncation: None,
             user: None,
             max_tool_calls: None,
@@ -1692,9 +1704,17 @@ mod tests {
         assert_eq!(responses_req.parallel_tool_calls, Some(false));
         assert_eq!(responses_req.max_output_tokens, Some(256));
         assert!(matches!(
-            responses_req.reasoning_effort,
+            responses_req
+                .reasoning
+                .as_ref()
+                .and_then(|r| r.effort.as_ref()),
             Some(ReasoningEffort::High)
         ));
+        // CC `reasoning_effort` string must serialize as the NESTED Responses object
+        // (Codex requires this shape), never a top-level `reasoning_effort` key.
+        let serialized = serde_json::to_string(&responses_req).unwrap();
+        assert!(serialized.contains(r#""reasoning":{"effort":"high"}"#));
+        assert!(!serialized.contains("reasoning_effort"));
         assert!(matches!(
             responses_req.tool_choice,
             Some(ResponsesToolChoice::String(ref s)) if s == "auto"

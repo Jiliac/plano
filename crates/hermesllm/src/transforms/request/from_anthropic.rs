@@ -17,7 +17,8 @@ use crate::apis::openai::{
 use crate::apis::openai_responses::{
     IncludeEnum, InputContent, InputItem, InputMessage, InputParam,
     MessageContent as ResponsesMessageContent, MessageRole as ResponsesMessageRole, NamedFunction,
-    ReasoningEffort, ResponsesAPIRequest, Tool as ResponsesTool, ToolChoice as ResponsesToolChoice,
+    Reasoning, ReasoningEffort, ResponsesAPIRequest, Tool as ResponsesTool,
+    ToolChoice as ResponsesToolChoice,
 };
 use crate::clients::TransformError;
 use crate::transforms::lib::*;
@@ -103,16 +104,26 @@ impl TryFrom<AnthropicMessagesRequest> for ResponsesAPIRequest {
         let (tool_choice, parallel_tool_calls) =
             convert_anthropic_tool_choice_responses(req.tool_choice);
 
-        // Anthropic thinking config -> reasoning effort (budget tiers) + encrypted-content include.
-        let reasoning_effort =
-            req.thinking
-                .as_ref()
-                .map(|thinking| match thinking.budget_tokens.unwrap_or(0) {
+        // Anthropic thinking config -> nested reasoning object + encrypted-content include.
+        // `enabled` with a budget maps by the locked thresholds; `adaptive` (Claude Code's
+        // default, no budget_tokens) maps to Medium; `disabled` emits no reasoning object.
+        let reasoning = req
+            .thinking
+            .as_ref()
+            .and_then(|thinking| match thinking.thinking_type.as_str() {
+                "disabled" => None,
+                "adaptive" => Some(ReasoningEffort::Medium),
+                _ => Some(match thinking.budget_tokens.unwrap_or(0) {
                     b if b < 8000 => ReasoningEffort::Low,
                     b if b < 24000 => ReasoningEffort::Medium,
                     _ => ReasoningEffort::High,
-                });
-        let include = if reasoning_effort.is_some() {
+                }),
+            })
+            .map(|effort| Reasoning {
+                effort: Some(effort),
+                summary: None,
+            });
+        let include = if reasoning.is_some() {
             Some(vec![IncludeEnum::ReasoningEncryptedContent])
         } else {
             None
@@ -148,7 +159,7 @@ impl TryFrom<AnthropicMessagesRequest> for ResponsesAPIRequest {
             modalities: None,
             audio: None,
             text: None,
-            reasoning_effort,
+            reasoning,
             truncation: None,
             user,
             max_tool_calls: None,
@@ -1086,7 +1097,10 @@ mod tests {
 
         // thinking config (budget 10000) -> Medium effort + encrypted-content include.
         assert!(matches!(
-            responses_req.reasoning_effort,
+            responses_req
+                .reasoning
+                .as_ref()
+                .and_then(|r| r.effort.as_ref()),
             Some(ReasoningEffort::Medium)
         ));
         assert!(responses_req
@@ -1195,7 +1209,7 @@ mod tests {
 
         let responses_req: ResponsesAPIRequest = anthropic_request.try_into().unwrap();
 
-        assert!(responses_req.reasoning_effort.is_none());
+        assert!(responses_req.reasoning.is_none());
         assert!(responses_req.include.is_none());
         // stream=false is preserved so downstream normalize can reject it clearly.
         assert_eq!(responses_req.stream, Some(false));
@@ -1230,16 +1244,94 @@ mod tests {
             tool_choice: None,
         };
 
+        let effort = |r: &ResponsesAPIRequest| r.reasoning.as_ref().and_then(|x| x.effort.clone());
+
         let low: ResponsesAPIRequest = build(4000).try_into().unwrap();
-        assert!(matches!(low.reasoning_effort, Some(ReasoningEffort::Low)));
+        assert!(matches!(effort(&low), Some(ReasoningEffort::Low)));
 
         let medium: ResponsesAPIRequest = build(8000).try_into().unwrap();
-        assert!(matches!(
-            medium.reasoning_effort,
-            Some(ReasoningEffort::Medium)
-        ));
+        assert!(matches!(effort(&medium), Some(ReasoningEffort::Medium)));
 
         let high: ResponsesAPIRequest = build(30000).try_into().unwrap();
-        assert!(matches!(high.reasoning_effort, Some(ReasoningEffort::High)));
+        assert!(matches!(effort(&high), Some(ReasoningEffort::High)));
+    }
+
+    fn thinking_request(thinking_type: &str, budget_tokens: Option<u32>) -> MessagesRequest {
+        use crate::apis::anthropic::ThinkingConfig;
+        MessagesRequest {
+            model: "claude-sonnet-4".to_string(),
+            messages: vec![MessagesMessage {
+                role: MessagesRole::User,
+                content: MessagesMessageContent::Single("Hi".to_string()),
+            }],
+            max_tokens: 128,
+            container: None,
+            mcp_servers: None,
+            system: None,
+            metadata: None,
+            service_tier: None,
+            thinking: Some(ThinkingConfig {
+                thinking_type: thinking_type.to_string(),
+                budget_tokens,
+            }),
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            stream: None,
+            stop_sequences: None,
+            tools: None,
+            tool_choice: None,
+        }
+    }
+
+    /// Regression (Round-2 live defect): a thinking request must serialize the
+    /// NESTED `reasoning:{effort}` object the Codex Responses backend requires,
+    /// never a top-level `reasoning_effort` (Codex 400s on that, blocking Claude
+    /// Code on its first request).
+    #[test]
+    fn thinking_serializes_nested_reasoning_object_not_top_level_effort() {
+        let responses_req: ResponsesAPIRequest =
+            thinking_request("enabled", Some(10000)).try_into().unwrap();
+        let json = serde_json::to_string(&responses_req).unwrap();
+        assert!(
+            json.contains(r#""reasoning":{"effort":"medium"}"#),
+            "expected nested reasoning object, got: {json}"
+        );
+        assert!(
+            !json.contains("reasoning_effort"),
+            "must not emit top-level reasoning_effort, got: {json}"
+        );
+    }
+
+    /// Claude Code always sends `thinking:{"type":"adaptive"}` (no budget_tokens);
+    /// it must map to Medium effort (sane default, never a 400) and still request
+    /// encrypted reasoning content.
+    #[test]
+    fn adaptive_thinking_maps_to_medium_effort_with_include() {
+        let responses_req: ResponsesAPIRequest =
+            thinking_request("adaptive", None).try_into().unwrap();
+        assert!(matches!(
+            responses_req
+                .reasoning
+                .as_ref()
+                .and_then(|r| r.effort.as_ref()),
+            Some(ReasoningEffort::Medium)
+        ));
+        assert!(responses_req
+            .include
+            .as_ref()
+            .is_some_and(|inc| inc.iter().any(|i| matches!(
+                i,
+                crate::apis::openai_responses::IncludeEnum::ReasoningEncryptedContent
+            ))));
+    }
+
+    /// `thinking:{"type":"disabled"}` emits no reasoning object and no include.
+    #[test]
+    fn disabled_thinking_emits_no_reasoning() {
+        let responses_req: ResponsesAPIRequest =
+            thinking_request("disabled", None).try_into().unwrap();
+        assert!(responses_req.reasoning.is_none());
+        assert!(responses_req.include.is_none());
     }
 }

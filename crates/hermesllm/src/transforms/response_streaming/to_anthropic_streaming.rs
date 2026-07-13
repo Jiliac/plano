@@ -737,6 +737,28 @@ mod responses_to_anthropic_tests {
         }
     }
 
+    /// Regression (Round-2 live defect): gpt-5.4's terminal `response.completed`
+    /// carries `"reasoning":{"effort":"none",...}`. Before `ReasoningEffort::None`
+    /// existed the whole event failed to deserialize (`unknown variant 'none'`) and
+    /// was silently dropped, truncating the Anthropic ladder (no message_delta /
+    /// message_stop). This is the exact live gpt-5.4 payload lifted from envoy.log.
+    #[test]
+    fn completed_with_reasoning_effort_none_deserializes_and_maps_to_message_delta() {
+        let live = r#"{"type":"response.completed","response":{"id":"resp_0abd7f75f81d09a7016a552583aa248191ad085315fd8b07af","object":"response","created_at":1783965059,"status":"completed","background":false,"completed_at":1783965060,"error":null,"frequency_penalty":0.0,"incomplete_details":null,"instructions":"You are Codex, based on GPT-5.","max_output_tokens":null,"max_tool_calls":null,"model":"gpt-5.4","moderation":null,"output":[],"parallel_tool_calls":true,"presence_penalty":0.0,"previous_response_id":null,"prompt_cache_key":"32c04e62-7a32-4165-951b-6cd4226bb944","prompt_cache_retention":"24h","reasoning":{"context":"current_turn","effort":"none","mode":"standard","summary":null},"safety_identifier":"user-ASm7xuWg1H4kyWre5YNcPs87","service_tier":"default","store":false,"temperature":1.0,"text":{"format":{"type":"text"},"verbosity":"medium"},"tool_choice":"auto","tools":[],"top_logprobs":0,"top_p":0.98,"truncation":"disabled","usage":{"input_tokens":44,"input_tokens_details":{"cache_write_tokens":0,"cached_tokens":0},"output_tokens":7,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":51},"user":null,"metadata":{}},"sequence_number":10}"#;
+
+        let event: ResponsesAPIStreamEvent =
+            serde_json::from_str(live).expect("effort:\"none\" must deserialize");
+        let out: MessagesStreamEvent = event.try_into().unwrap();
+        match out {
+            MessagesStreamEvent::MessageDelta { delta, usage } => {
+                assert_eq!(delta.stop_reason, MessagesStopReason::EndTurn);
+                assert_eq!(usage.input_tokens, 44);
+                assert_eq!(usage.output_tokens, 7);
+            }
+            other => panic!("expected MessageDelta, got {other:?}"),
+        }
+    }
+
     #[test]
     fn completed_with_function_call_output_maps_to_tool_use_stop_reason() {
         let output = r#"[{"type":"function_call","id":"fc_1","status":"completed","call_id":"call_abc","name":"get_weather","arguments":"{}"}]"#;
