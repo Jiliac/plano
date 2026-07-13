@@ -504,18 +504,17 @@ pub struct UserLocation {
 pub enum ToolChoice {
     /// Auto, none, or required
     String(String),
-    /// Named tool choice
+    /// Named (forced specific tool) choice. The Responses API uses a FLAT
+    /// shape `{"type":"function","name":"X"}` — unlike ChatCompletions'
+    /// nested `{"type":"function","function":{"name":"X"}}`. Do not nest a
+    /// `function` object here; the echo test
+    /// `test_responses_response_tolerates_object_form_tool_choice` pins the
+    /// flat shape the backend actually sends/expects.
     Named {
         #[serde(rename = "type")]
         tool_type: String,
-        function: NamedFunction,
+        name: String,
     },
-}
-
-/// Named function for tool choice
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NamedFunction {
-    pub name: String,
 }
 
 // ============================================================================
@@ -1803,6 +1802,52 @@ mod tests {
         let resp: ResponsesAPIResponse =
             serde_json::from_str(string_form).expect("string-form tool_choice must deserialize");
         assert_eq!(resp.tool_choice, json!("auto"));
+    }
+
+    /// Regression: a forced-tool `tool_choice` on an outgoing `ResponsesAPIRequest`
+    /// must serialize in the Responses API's FLAT shape
+    /// `{"type":"function","name":"X"}` — NOT the ChatCompletions nested
+    /// `{"type":"function","function":{"name":"X"}}` shape. The Codex Responses
+    /// backend rejects (or silently mishandles) the nested form.
+    #[test]
+    fn test_request_named_tool_choice_serializes_flat() {
+        let req = ResponsesAPIRequest {
+            model: "gpt-5.6".to_string(),
+            input: InputParam::Text("what's the weather?".to_string()),
+            include: None,
+            parallel_tool_calls: None,
+            store: None,
+            instructions: None,
+            stream: None,
+            stream_options: None,
+            conversation: None,
+            tools: None,
+            tool_choice: Some(ToolChoice::Named {
+                tool_type: "function".to_string(),
+                name: "get_weather".to_string(),
+            }),
+            max_output_tokens: None,
+            temperature: None,
+            top_p: None,
+            metadata: None,
+            previous_response_id: None,
+            modalities: None,
+            audio: None,
+            text: None,
+            reasoning: None,
+            truncation: None,
+            user: None,
+            max_tool_calls: None,
+            service_tier: None,
+            background: None,
+            top_logprobs: None,
+        };
+
+        let value = serde_json::to_value(&req).expect("request must serialize");
+        assert_eq!(
+            value["tool_choice"],
+            json!({"type":"function","name":"get_weather"})
+        );
     }
 
     /// Regression: a Responses identity-passthrough request replaying a prior

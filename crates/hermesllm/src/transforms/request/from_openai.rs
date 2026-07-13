@@ -16,8 +16,8 @@ use crate::apis::openai::{
 
 use crate::apis::openai_responses::{
     InputContent, InputItem, InputMessage, InputParam, MessageContent as ResponsesMessageContent,
-    MessageRole, Modality, NamedFunction, Reasoning, ReasoningEffort, ResponseStreamOptions,
-    ResponsesAPIRequest, Tool as ResponsesTool, ToolChoice as ResponsesToolChoice,
+    MessageRole, Modality, Reasoning, ReasoningEffort, ResponseStreamOptions, ResponsesAPIRequest,
+    Tool as ResponsesTool, ToolChoice as ResponsesToolChoice,
 };
 use crate::clients::TransformError;
 use crate::transforms::lib::*;
@@ -702,11 +702,9 @@ impl TryFrom<ResponsesAPIRequest> for ChatCompletionsRequest {
                             _ => ToolChoice::Type(ToolChoiceType::Auto), // Default to auto for unknown strings
                         }
                     }
-                    ResponsesToolChoice::Named { function, .. } => ToolChoice::Function {
+                    ResponsesToolChoice::Named { name, .. } => ToolChoice::Function {
                         choice_type: "function".to_string(),
-                        function: crate::apis::openai::FunctionChoice {
-                            name: function.name,
-                        },
+                        function: crate::apis::openai::FunctionChoice { name },
                     },
                 }
             }),
@@ -800,9 +798,7 @@ impl TryFrom<ChatCompletionsRequest> for ResponsesAPIRequest {
             }
             ToolChoice::Function { function, .. } => ResponsesToolChoice::Named {
                 tool_type: "function".to_string(),
-                function: NamedFunction {
-                    name: function.name,
-                },
+                name: function.name,
             },
         });
 

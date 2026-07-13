@@ -16,9 +16,8 @@ use crate::apis::openai::{
 };
 use crate::apis::openai_responses::{
     IncludeEnum, InputContent, InputItem, InputMessage, InputParam,
-    MessageContent as ResponsesMessageContent, MessageRole as ResponsesMessageRole, NamedFunction,
-    Reasoning, ReasoningEffort, ResponsesAPIRequest, Tool as ResponsesTool,
-    ToolChoice as ResponsesToolChoice,
+    MessageContent as ResponsesMessageContent, MessageRole as ResponsesMessageRole, Reasoning,
+    ReasoningEffort, ResponsesAPIRequest, Tool as ResponsesTool, ToolChoice as ResponsesToolChoice,
 };
 use crate::clients::TransformError;
 use crate::transforms::lib::*;
@@ -350,7 +349,7 @@ fn convert_anthropic_tool_choice_responses(
                 MessagesToolChoiceType::Tool => {
                     choice.name.map(|name| ResponsesToolChoice::Named {
                         tool_type: "function".to_string(),
-                        function: NamedFunction { name },
+                        name,
                     })
                 }
             };

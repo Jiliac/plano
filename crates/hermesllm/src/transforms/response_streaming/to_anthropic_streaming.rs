@@ -425,17 +425,26 @@ fn responses_stop_reason(response: &ResponsesAPIResponse) -> MessagesStopReason 
 /// Convert Responses API usage (signed i32 fields) to Anthropic usage (u32),
 /// clamping negatives to zero and mapping cached input tokens to the Anthropic
 /// cache-read counter.
+///
+/// Responses `usage.input_tokens` INCLUDES cached tokens, but Anthropic
+/// Messages semantics have `usage.input_tokens` EXCLUDE cache reads (which are
+/// reported separately via `cache_read_input_tokens`). Subtract the cached
+/// count so a cache hit doesn't get counted twice.
 fn responses_usage_to_anthropic(usage: Option<&ResponseUsage>) -> MessagesUsage {
     match usage {
-        Some(usage) => MessagesUsage {
-            input_tokens: usage.input_tokens.max(0) as u32,
-            output_tokens: usage.output_tokens.max(0) as u32,
-            cache_creation_input_tokens: None,
-            cache_read_input_tokens: usage
+        Some(usage) => {
+            let cached_tokens = usage
                 .input_tokens_details
                 .as_ref()
-                .map(|details| details.cached_tokens.max(0) as u32),
-        },
+                .map(|details| details.cached_tokens.max(0) as u32);
+            MessagesUsage {
+                input_tokens: (usage.input_tokens.max(0) as u32)
+                    .saturating_sub(cached_tokens.unwrap_or(0)),
+                output_tokens: usage.output_tokens.max(0) as u32,
+                cache_creation_input_tokens: None,
+                cache_read_input_tokens: cached_tokens,
+            }
+        }
         None => MessagesUsage {
             input_tokens: 0,
             output_tokens: 0,
@@ -735,6 +744,11 @@ mod responses_to_anthropic_tests {
         assert!(matches!(out, MessagesStreamEvent::Ping));
     }
 
+    /// Regression: Responses `usage.input_tokens` INCLUDES cached tokens, but
+    /// Anthropic Messages `usage.input_tokens` EXCLUDES cache reads (reported
+    /// separately via `cache_read_input_tokens`). Without subtracting, a cache
+    /// hit was counted in both `input_tokens` AND `cache_read_input_tokens`,
+    /// double-counting billed/reported tokens.
     #[test]
     fn completed_end_turn_maps_to_message_delta_with_usage() {
         let event = completed_event(
@@ -747,7 +761,8 @@ mod responses_to_anthropic_tests {
         match out {
             MessagesStreamEvent::MessageDelta { delta, usage } => {
                 assert_eq!(delta.stop_reason, MessagesStopReason::EndTurn);
-                assert_eq!(usage.input_tokens, 17);
+                // 17 total input tokens minus 5 cached == 12 non-cached input tokens.
+                assert_eq!(usage.input_tokens, 12);
                 assert_eq!(usage.output_tokens, 16);
                 assert_eq!(usage.cache_read_input_tokens, Some(5));
             }
