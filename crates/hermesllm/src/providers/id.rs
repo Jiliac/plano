@@ -166,6 +166,12 @@ impl ProviderId {
                 SupportedUpstreamAPIs::OpenAIResponsesAPI(OpenAIApi::Responses)
             }
 
+            // ChatGPT's Codex backend only serves the Responses API - all client APIs
+            // (Anthropic Messages, OpenAI ChatCompletions, OpenAI Responses) map to it.
+            (ProviderId::ChatGPT, _) => {
+                SupportedUpstreamAPIs::OpenAIResponsesAPI(OpenAIApi::Responses)
+            }
+
             // OpenAI-compatible providers only support OpenAI chat completions
             (
                 ProviderId::OpenAI
@@ -185,7 +191,6 @@ impl ProviderId {
                 | ProviderId::Qwen
                 | ProviderId::DigitalOcean
                 | ProviderId::OpenRouter
-                | ProviderId::ChatGPT
                 | ProviderId::Astraflow
                 | ProviderId::AstraflowCN
                 | ProviderId::Meta
@@ -211,7 +216,6 @@ impl ProviderId {
                 | ProviderId::Qwen
                 | ProviderId::DigitalOcean
                 | ProviderId::OpenRouter
-                | ProviderId::ChatGPT
                 | ProviderId::Astraflow
                 | ProviderId::AstraflowCN
                 | ProviderId::Meta
@@ -219,9 +223,9 @@ impl ProviderId {
                 SupportedAPIsFromClient::OpenAIChatCompletions(_),
             ) => SupportedUpstreamAPIs::OpenAIChatCompletions(OpenAIApi::ChatCompletions),
 
-            // OpenAI Responses API - OpenAI, xAI, and ChatGPT support this natively
+            // OpenAI Responses API - OpenAI and xAI support this natively
             (
-                ProviderId::OpenAI | ProviderId::XAI | ProviderId::ChatGPT,
+                ProviderId::OpenAI | ProviderId::XAI,
                 SupportedAPIsFromClient::OpenAIResponsesAPI(_),
             ) => SupportedUpstreamAPIs::OpenAIResponsesAPI(OpenAIApi::Responses),
 
@@ -526,6 +530,85 @@ mod tests {
         assert!(matches!(
             upstream,
             SupportedUpstreamAPIs::OpenAIResponsesAPI(OpenAIApi::Responses)
+        ));
+    }
+
+    #[test]
+    fn test_chatgpt_compatible_api() {
+        use crate::clients::endpoints::{SupportedAPIsFromClient, SupportedUpstreamAPIs};
+
+        // The Codex backend only serves the Responses API, so every client API
+        // shape must resolve to OpenAIResponsesAPI for the ChatGPT provider.
+        let anthropic_client =
+            SupportedAPIsFromClient::AnthropicMessagesAPI(AnthropicApi::Messages);
+        let upstream = ProviderId::ChatGPT.compatible_api_for_client(&anthropic_client, false);
+        assert!(
+            matches!(
+                upstream,
+                SupportedUpstreamAPIs::OpenAIResponsesAPI(OpenAIApi::Responses)
+            ),
+            "chatgpt should translate Anthropic client to OpenAIResponsesAPI upstream"
+        );
+
+        let chat_completions_client =
+            SupportedAPIsFromClient::OpenAIChatCompletions(OpenAIApi::ChatCompletions);
+        let upstream =
+            ProviderId::ChatGPT.compatible_api_for_client(&chat_completions_client, false);
+        assert!(
+            matches!(
+                upstream,
+                SupportedUpstreamAPIs::OpenAIResponsesAPI(OpenAIApi::Responses)
+            ),
+            "chatgpt should translate ChatCompletions client to OpenAIResponsesAPI upstream"
+        );
+
+        let responses_client = SupportedAPIsFromClient::OpenAIResponsesAPI(OpenAIApi::Responses);
+        let upstream = ProviderId::ChatGPT.compatible_api_for_client(&responses_client, false);
+        assert!(
+            matches!(
+                upstream,
+                SupportedUpstreamAPIs::OpenAIResponsesAPI(OpenAIApi::Responses)
+            ),
+            "chatgpt should keep Responses client on OpenAIResponsesAPI upstream"
+        );
+    }
+
+    #[test]
+    fn test_openai_and_openrouter_compatible_api_unchanged() {
+        use crate::clients::endpoints::{SupportedAPIsFromClient, SupportedUpstreamAPIs};
+
+        // Control: grouped OpenAI-compatible providers still map to ChatCompletions
+        // upstream for Anthropic/ChatCompletions clients (unaffected by ChatGPT carve-out).
+        let anthropic_client =
+            SupportedAPIsFromClient::AnthropicMessagesAPI(AnthropicApi::Messages);
+        assert!(matches!(
+            ProviderId::OpenAI.compatible_api_for_client(&anthropic_client, false),
+            SupportedUpstreamAPIs::OpenAIChatCompletions(_)
+        ));
+        assert!(matches!(
+            ProviderId::OpenRouter.compatible_api_for_client(&anthropic_client, false),
+            SupportedUpstreamAPIs::OpenAIChatCompletions(_)
+        ));
+
+        let chat_completions_client =
+            SupportedAPIsFromClient::OpenAIChatCompletions(OpenAIApi::ChatCompletions);
+        assert!(matches!(
+            ProviderId::OpenAI.compatible_api_for_client(&chat_completions_client, false),
+            SupportedUpstreamAPIs::OpenAIChatCompletions(_)
+        ));
+        assert!(matches!(
+            ProviderId::OpenRouter.compatible_api_for_client(&chat_completions_client, false),
+            SupportedUpstreamAPIs::OpenAIChatCompletions(_)
+        ));
+
+        // Control: Anthropic provider mappings unchanged.
+        assert!(matches!(
+            ProviderId::Anthropic.compatible_api_for_client(&anthropic_client, false),
+            SupportedUpstreamAPIs::AnthropicMessagesAPI(_)
+        ));
+        assert!(matches!(
+            ProviderId::Anthropic.compatible_api_for_client(&chat_completions_client, false),
+            SupportedUpstreamAPIs::OpenAIChatCompletions(_)
         ));
     }
 }

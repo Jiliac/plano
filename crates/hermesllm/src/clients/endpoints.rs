@@ -187,6 +187,8 @@ impl SupportedAPIsFromClient {
                             build_endpoint("/v1", "/chat/completions")
                         }
                     }
+                    // Codex backend only serves the Responses API
+                    ProviderId::ChatGPT => route_by_provider("/responses"),
                     _ => build_endpoint("/v1", "/chat/completions"),
                 }
             }
@@ -203,8 +205,12 @@ impl SupportedAPIsFromClient {
                 }
             }
             SupportedAPIsFromClient::OpenAIChatCompletions(_) => {
-                // For Chat Completions API, use the standard chat/completions path
-                route_by_provider("/chat/completions")
+                // For Chat Completions API, use the standard chat/completions path,
+                // except for ChatGPT whose Codex backend only serves the Responses API
+                match provider_id {
+                    ProviderId::ChatGPT => route_by_provider("/responses"),
+                    _ => route_by_provider("/chat/completions"),
+                }
             }
         }
     }
@@ -766,6 +772,113 @@ mod tests {
                 false
             ),
             "/v1/responses"
+        );
+    }
+
+    #[test]
+    fn test_anthropic_client_chatgpt_provider_targets_responses_endpoint() {
+        let api = SupportedAPIsFromClient::AnthropicMessagesAPI(AnthropicApi::Messages);
+
+        // With the Codex base_url_path_prefix configured
+        assert_eq!(
+            api.target_endpoint_for_provider(
+                &ProviderId::ChatGPT,
+                "/v1/messages",
+                "gpt-5.4",
+                false,
+                Some("/backend-api/codex"),
+                false
+            ),
+            "/backend-api/codex/responses"
+        );
+
+        // Without a prefix, falls back to the default /v1 responses path
+        assert_eq!(
+            api.target_endpoint_for_provider(
+                &ProviderId::ChatGPT,
+                "/v1/messages",
+                "gpt-5.4",
+                false,
+                None,
+                false
+            ),
+            "/v1/responses"
+        );
+    }
+
+    #[test]
+    fn test_chat_completions_client_chatgpt_provider_targets_responses_endpoint() {
+        let api = SupportedAPIsFromClient::OpenAIChatCompletions(OpenAIApi::ChatCompletions);
+
+        // With the Codex base_url_path_prefix configured
+        assert_eq!(
+            api.target_endpoint_for_provider(
+                &ProviderId::ChatGPT,
+                "/v1/chat/completions",
+                "gpt-5.4",
+                false,
+                Some("/backend-api/codex"),
+                false
+            ),
+            "/backend-api/codex/responses"
+        );
+
+        // Without a prefix, falls back to the default /v1 responses path
+        assert_eq!(
+            api.target_endpoint_for_provider(
+                &ProviderId::ChatGPT,
+                "/v1/chat/completions",
+                "gpt-5.4",
+                false,
+                None,
+                false
+            ),
+            "/v1/responses"
+        );
+    }
+
+    #[test]
+    fn test_openai_provider_endpoints_unchanged_by_chatgpt_carveout() {
+        // Control: OpenAI provider still routes Anthropic/ChatCompletions clients
+        // to /chat/completions, unaffected by the ChatGPT special-case.
+        let anthropic_api = SupportedAPIsFromClient::AnthropicMessagesAPI(AnthropicApi::Messages);
+        assert_eq!(
+            anthropic_api.target_endpoint_for_provider(
+                &ProviderId::OpenAI,
+                "/v1/messages",
+                "gpt-5.4",
+                false,
+                None,
+                false
+            ),
+            "/v1/chat/completions"
+        );
+
+        let chat_completions_api =
+            SupportedAPIsFromClient::OpenAIChatCompletions(OpenAIApi::ChatCompletions);
+        assert_eq!(
+            chat_completions_api.target_endpoint_for_provider(
+                &ProviderId::OpenAI,
+                "/v1/chat/completions",
+                "gpt-5.4",
+                false,
+                None,
+                false
+            ),
+            "/v1/chat/completions"
+        );
+
+        // Control: Anthropic provider mapping unchanged.
+        assert_eq!(
+            anthropic_api.target_endpoint_for_provider(
+                &ProviderId::Anthropic,
+                "/v1/messages",
+                "claude-sonnet-4-6",
+                false,
+                None,
+                false
+            ),
+            "/v1/messages"
         );
     }
 }
