@@ -15,7 +15,8 @@ use crate::apis::openai::{
 };
 
 use crate::apis::openai_responses::{
-    InputContent, InputItem, InputParam, MessageRole, Modality, ReasoningEffort,
+    InputContent, InputItem, InputMessage, InputParam, MessageContent as ResponsesMessageContent,
+    MessageRole, Modality, NamedFunction, ReasoningEffort, ResponseStreamOptions,
     ResponsesAPIRequest, Tool as ResponsesTool, ToolChoice as ResponsesToolChoice,
 };
 use crate::clients::TransformError;
@@ -703,6 +704,144 @@ impl TryFrom<ResponsesAPIRequest> for ChatCompletionsRequest {
             parallel_tool_calls: req.parallel_tool_calls,
             web_search_options,
             ..Default::default()
+        })
+    }
+}
+
+// Conversion from OpenAI ChatCompletions to the OpenAI Responses API request.
+//
+// This mirrors the reverse `ResponsesAPIRequest -> ChatCompletionsRequest` transform above.
+// ChatCompletions has no reasoning concept, so nothing maps onto Responses `reasoning` items.
+impl TryFrom<ChatCompletionsRequest> for ResponsesAPIRequest {
+    type Error = TransformError;
+
+    fn try_from(req: ChatCompletionsRequest) -> Result<Self, Self::Error> {
+        let mut instructions_parts: Vec<String> = Vec::new();
+        let mut input_items: Vec<InputItem> = Vec::new();
+
+        for message in req.messages {
+            match message.role {
+                // system/developer messages accumulate into instructions.
+                Role::System | Role::Developer => {
+                    instructions_parts.push(message.content.extract_text());
+                }
+                Role::User => {
+                    input_items.push(InputItem::Message(InputMessage {
+                        role: MessageRole::User,
+                        content: ResponsesMessageContent::Text(message.content.extract_text()),
+                    }));
+                }
+                Role::Assistant => {
+                    let text = message.content.extract_text();
+                    if !text.is_empty() {
+                        input_items.push(InputItem::Message(InputMessage {
+                            role: MessageRole::Assistant,
+                            content: ResponsesMessageContent::Text(text),
+                        }));
+                    }
+                    if let Some(tool_calls) = message.tool_calls {
+                        for tool_call in tool_calls {
+                            input_items.push(InputItem::FunctionCall {
+                                item_type: "function_call".to_string(),
+                                id: None,
+                                name: tool_call.function.name,
+                                arguments: tool_call.function.arguments,
+                                call_id: tool_call.id,
+                            });
+                        }
+                    }
+                }
+                Role::Tool => {
+                    input_items.push(InputItem::FunctionCallOutput {
+                        item_type: "function_call_output".to_string(),
+                        call_id: message.tool_call_id.unwrap_or_default(),
+                        output: serde_json::Value::String(message.content.extract_text()),
+                    });
+                }
+            }
+        }
+
+        let instructions = if instructions_parts.is_empty() {
+            None
+        } else {
+            Some(instructions_parts.join("\n"))
+        };
+
+        let tools = req.tools.map(|tools| {
+            tools
+                .into_iter()
+                .map(|tool| ResponsesTool::Function {
+                    name: tool.function.name,
+                    description: tool.function.description,
+                    parameters: Some(tool.function.parameters),
+                    strict: tool.function.strict,
+                })
+                .collect::<Vec<_>>()
+        });
+
+        let tool_choice = req.tool_choice.map(|choice| match choice {
+            ToolChoice::Type(ToolChoiceType::Auto) => {
+                ResponsesToolChoice::String("auto".to_string())
+            }
+            ToolChoice::Type(ToolChoiceType::Required) => {
+                ResponsesToolChoice::String("required".to_string())
+            }
+            ToolChoice::Type(ToolChoiceType::None) => {
+                ResponsesToolChoice::String("none".to_string())
+            }
+            ToolChoice::Function { function, .. } => ResponsesToolChoice::Named {
+                tool_type: "function".to_string(),
+                function: NamedFunction {
+                    name: function.name,
+                },
+            },
+        });
+
+        let reasoning_effort = req
+            .reasoning_effort
+            .as_deref()
+            .and_then(|effort| match effort {
+                "low" => Some(ReasoningEffort::Low),
+                "medium" => Some(ReasoningEffort::Medium),
+                "high" => Some(ReasoningEffort::High),
+                _ => None,
+            });
+
+        // Prefer max_completion_tokens, fall back to the deprecated max_tokens.
+        let max_output_tokens = req
+            .max_completion_tokens
+            .or(req.max_tokens)
+            .map(|t| t as i32);
+
+        Ok(ResponsesAPIRequest {
+            model: req.model,
+            input: InputParam::Items(input_items),
+            include: None,
+            parallel_tool_calls: req.parallel_tool_calls,
+            store: req.store,
+            instructions,
+            stream: req.stream,
+            stream_options: req.stream_options.map(|opts| ResponseStreamOptions {
+                include_usage: opts.include_usage,
+            }),
+            conversation: None,
+            tools,
+            tool_choice,
+            max_output_tokens,
+            temperature: req.temperature,
+            top_p: req.top_p,
+            metadata: req.metadata,
+            previous_response_id: None,
+            modalities: None,
+            audio: None,
+            text: None,
+            reasoning_effort,
+            truncation: None,
+            user: req.user,
+            max_tool_calls: None,
+            service_tier: req.service_tier,
+            background: None,
+            top_logprobs: req.top_logprobs.map(|t| t as i32),
         })
     }
 }
@@ -1474,5 +1613,140 @@ mod tests {
             converted.messages[1].tool_call_id.as_deref(),
             Some("toolu_abc123")
         );
+    }
+
+    #[test]
+    fn test_chat_completions_to_responses_tool_calls_and_scalars() {
+        let chat_req = ChatCompletionsRequest {
+            model: "gpt-4o".to_string(),
+            messages: vec![
+                Message {
+                    role: Role::System,
+                    content: Some(MessageContent::Text("You are helpful.".to_string())),
+                    name: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                },
+                Message {
+                    role: Role::User,
+                    content: Some(MessageContent::Text("What's the weather?".to_string())),
+                    name: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                },
+                Message {
+                    role: Role::Assistant,
+                    content: Some(MessageContent::Text("Checking.".to_string())),
+                    name: None,
+                    tool_calls: Some(vec![OpenAIToolCall {
+                        id: "call_1".to_string(),
+                        call_type: "function".to_string(),
+                        function: OpenAIFunctionCall {
+                            name: "get_weather".to_string(),
+                            arguments: "{\"location\":\"Paris\"}".to_string(),
+                        },
+                    }]),
+                    tool_call_id: None,
+                },
+                Message {
+                    role: Role::Tool,
+                    content: Some(MessageContent::Text("Sunny".to_string())),
+                    name: None,
+                    tool_calls: None,
+                    tool_call_id: Some("call_1".to_string()),
+                },
+            ],
+            temperature: Some(0.3),
+            top_p: Some(0.9),
+            user: Some("user-42".to_string()),
+            stream: Some(true),
+            parallel_tool_calls: Some(false),
+            max_completion_tokens: Some(256),
+            reasoning_effort: Some("high".to_string()),
+            tools: Some(vec![Tool {
+                tool_type: "function".to_string(),
+                function: Function {
+                    name: "get_weather".to_string(),
+                    description: Some("Get the weather".to_string()),
+                    parameters: json!({"type": "object", "properties": {}}),
+                    strict: None,
+                },
+            }]),
+            tool_choice: Some(ToolChoice::Type(ToolChoiceType::Auto)),
+            ..Default::default()
+        };
+
+        let responses_req: ResponsesAPIRequest = chat_req.try_into().unwrap();
+
+        // system -> instructions.
+        assert_eq!(
+            responses_req.instructions.as_deref(),
+            Some("You are helpful.")
+        );
+
+        // scalars.
+        assert_eq!(responses_req.temperature, Some(0.3));
+        assert_eq!(responses_req.top_p, Some(0.9));
+        assert_eq!(responses_req.user.as_deref(), Some("user-42"));
+        assert_eq!(responses_req.stream, Some(true));
+        assert_eq!(responses_req.parallel_tool_calls, Some(false));
+        assert_eq!(responses_req.max_output_tokens, Some(256));
+        assert!(matches!(
+            responses_req.reasoning_effort,
+            Some(ReasoningEffort::High)
+        ));
+        assert!(matches!(
+            responses_req.tool_choice,
+            Some(ResponsesToolChoice::String(ref s)) if s == "auto"
+        ));
+
+        let InputParam::Items(items) = &responses_req.input else {
+            panic!("expected items input");
+        };
+        // user message, assistant message, function call, function output.
+        assert_eq!(items.len(), 4);
+        assert!(matches!(
+            &items[0],
+            InputItem::Message(InputMessage {
+                role: MessageRole::User,
+                ..
+            })
+        ));
+        assert!(matches!(
+            &items[1],
+            InputItem::Message(InputMessage {
+                role: MessageRole::Assistant,
+                ..
+            })
+        ));
+        assert!(matches!(
+            &items[2],
+            InputItem::FunctionCall { name, call_id, .. }
+                if name == "get_weather" && call_id == "call_1"
+        ));
+        assert!(matches!(
+            &items[3],
+            InputItem::FunctionCallOutput { call_id, output, .. }
+                if call_id == "call_1" && output.as_str() == Some("Sunny")
+        ));
+    }
+
+    #[test]
+    fn test_chat_completions_to_responses_max_tokens_fallback() {
+        let chat_req = ChatCompletionsRequest {
+            model: "gpt-4o".to_string(),
+            messages: vec![Message {
+                role: Role::User,
+                content: Some(MessageContent::Text("Hi".to_string())),
+                name: None,
+                tool_calls: None,
+                tool_call_id: None,
+            }],
+            max_tokens: Some(99),
+            ..Default::default()
+        };
+
+        let responses_req: ResponsesAPIRequest = chat_req.try_into().unwrap();
+        assert_eq!(responses_req.max_output_tokens, Some(99));
     }
 }

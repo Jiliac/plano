@@ -113,7 +113,7 @@ impl ProviderRequestType {
         if provider_id == ProviderId::ChatGPT {
             if let Self::ResponsesAPIRequest(req) = self {
                 use crate::apis::openai_responses::{
-                    InputItem, InputMessage, InputParam, MessageContent, MessageRole,
+                    IncludeEnum, InputItem, InputMessage, InputParam, MessageContent, MessageRole,
                 };
 
                 const CHATGPT_BASE_INSTRUCTIONS: &str =
@@ -146,6 +146,32 @@ impl ProviderRequestType {
                 }
                 if let InputParam::SingleItem(item) = &req.input {
                     req.input = InputParam::Items(vec![item.clone()]);
+                }
+
+                // The Codex backend runs with store=false, so max_output_tokens/truncation
+                // are unsupported and must be omitted entirely.
+                req.max_output_tokens = None;
+                req.truncation = None;
+
+                // Drop reasoning items that carry an id (rs_* item refs): they are invalid under
+                // store=false. Reasoning items minted locally (id: None) are kept for replay.
+                if let InputParam::Items(items) = &mut req.input {
+                    items.retain(|item| !matches!(item, InputItem::Reasoning { id: Some(_), .. }));
+                }
+
+                // Ensure encrypted reasoning content is requested whenever the request carries
+                // reasoning (either replayed reasoning items or a reasoning effort setting).
+                let has_reasoning = req.reasoning_effort.is_some()
+                    || matches!(&req.input, InputParam::Items(items)
+                        if items.iter().any(|item| matches!(item, InputItem::Reasoning { .. })));
+                if has_reasoning {
+                    let include = req.include.get_or_insert_with(Vec::new);
+                    if !include
+                        .iter()
+                        .any(|i| matches!(i, IncludeEnum::ReasoningEncryptedContent))
+                    {
+                        include.push(IncludeEnum::ReasoningEncryptedContent);
+                    }
                 }
             }
         }
@@ -362,13 +388,18 @@ impl TryFrom<(ProviderRequestType, &SupportedUpstreamAPIs)> for ProviderRequestT
                 Ok(ProviderRequestType::BedrockConverseStream(bedrock_req))
             }
             (
-                ProviderRequestType::ChatCompletionsRequest(_),
+                ProviderRequestType::ChatCompletionsRequest(chat_req),
                 SupportedUpstreamAPIs::OpenAIResponsesAPI(_),
             ) => {
-                Err(ProviderRequestError {
-                    message: "Conversion from ChatCompletionsRequest to ResponsesAPIRequest is not supported. ResponsesAPI can only be used as a client API, not as an upstream API.".to_string(),
-                    source: None,
-                })
+                let responses_req =
+                    ResponsesAPIRequest::try_from(chat_req).map_err(|e| ProviderRequestError {
+                        message: format!(
+                            "Failed to convert ChatCompletionsRequest to ResponsesAPIRequest: {}",
+                            e
+                        ),
+                        source: Some(Box::new(e)),
+                    })?;
+                Ok(ProviderRequestType::ResponsesAPIRequest(responses_req))
             }
 
             // ============================================================================
@@ -423,13 +454,19 @@ impl TryFrom<(ProviderRequestType, &SupportedUpstreamAPIs)> for ProviderRequestT
                 Ok(ProviderRequestType::BedrockConverseStream(bedrock_req))
             }
             (
-                ProviderRequestType::MessagesRequest(_),
+                ProviderRequestType::MessagesRequest(messages_req),
                 SupportedUpstreamAPIs::OpenAIResponsesAPI(_),
             ) => {
-                Err(ProviderRequestError {
-                    message: "Conversion from MessagesRequest to ResponsesAPIRequest is not supported. ResponsesAPI can only be used as a client API, not as an upstream API.".to_string(),
-                    source: None,
-                })
+                let responses_req = ResponsesAPIRequest::try_from(messages_req).map_err(|e| {
+                    ProviderRequestError {
+                        message: format!(
+                            "Failed to convert MessagesRequest to ResponsesAPIRequest: {}",
+                            e
+                        ),
+                        source: Some(Box::new(e)),
+                    }
+                })?;
+                Ok(ProviderRequestType::ResponsesAPIRequest(responses_req))
             }
 
             // ============================================================================
@@ -965,6 +1002,141 @@ mod tests {
     }
 
     #[test]
+    fn test_chatgpt_non_streaming_messages_returns_clear_error() {
+        use crate::apis::anthropic::MessagesRequest as AnthropicMessagesRequest;
+        use crate::apis::openai::OpenAIApi;
+
+        let messages_req = AnthropicMessagesRequest {
+            model: "claude-sonnet-4".to_string(),
+            messages: vec![crate::apis::anthropic::MessagesMessage {
+                role: crate::apis::anthropic::MessagesRole::User,
+                content: crate::apis::anthropic::MessagesMessageContent::Single("Hi".to_string()),
+            }],
+            max_tokens: 100,
+            container: None,
+            mcp_servers: None,
+            service_tier: None,
+            thinking: None,
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            // Non-streaming request must flow through so normalize can 400 clearly.
+            stream: Some(false),
+            stop_sequences: None,
+            system: None,
+            tools: None,
+            tool_choice: None,
+            metadata: None,
+        };
+
+        // Client -> upstream conversion preserves stream=false.
+        let upstream_api = SupportedUpstreamAPIs::OpenAIResponsesAPI(OpenAIApi::Responses);
+        let mut request = ProviderRequestType::try_from((
+            ProviderRequestType::MessagesRequest(messages_req),
+            &upstream_api,
+        ))
+        .unwrap();
+
+        let err = request
+            .normalize_for_upstream(ProviderId::ChatGPT, &upstream_api)
+            .unwrap_err();
+        assert!(err
+            .message
+            .contains("Non-streaming requests are not supported"));
+    }
+
+    #[test]
+    fn test_normalize_for_upstream_chatgpt_responses_reasoning_and_limits() {
+        use crate::apis::openai::OpenAIApi;
+        use crate::apis::openai_responses::{
+            IncludeEnum, InputItem, InputParam, ResponsesAPIRequest,
+        };
+
+        let reasoning_with_id = InputItem::Reasoning {
+            item_type: "reasoning".to_string(),
+            id: Some("rs_abc123".to_string()),
+            summary: Vec::new(),
+            content: Vec::new(),
+            encrypted_content: Some("enc-with-id".to_string()),
+        };
+        let reasoning_without_id = InputItem::Reasoning {
+            item_type: "reasoning".to_string(),
+            id: None,
+            summary: Vec::new(),
+            content: Vec::new(),
+            encrypted_content: Some("enc-no-id".to_string()),
+        };
+
+        let mut request = ProviderRequestType::ResponsesAPIRequest(ResponsesAPIRequest {
+            model: "gpt-5-codex".to_string(),
+            input: InputParam::Items(vec![reasoning_with_id, reasoning_without_id]),
+            include: None,
+            parallel_tool_calls: None,
+            store: None,
+            instructions: None,
+            stream: Some(true),
+            stream_options: None,
+            conversation: None,
+            tools: None,
+            tool_choice: None,
+            max_output_tokens: Some(2048),
+            temperature: None,
+            top_p: None,
+            metadata: None,
+            previous_response_id: None,
+            modalities: None,
+            audio: None,
+            text: None,
+            reasoning_effort: None,
+            truncation: Some("auto".to_string()),
+            user: None,
+            max_tool_calls: None,
+            service_tier: None,
+            background: None,
+            top_logprobs: None,
+        });
+
+        request
+            .normalize_for_upstream(
+                ProviderId::ChatGPT,
+                &SupportedUpstreamAPIs::OpenAIResponsesAPI(OpenAIApi::Responses),
+            )
+            .unwrap();
+
+        let ProviderRequestType::ResponsesAPIRequest(req) = request else {
+            panic!("expected responses request");
+        };
+
+        // max_output_tokens and truncation are stripped for the Codex upstream.
+        assert_eq!(req.max_output_tokens, None);
+        assert_eq!(req.truncation, None);
+
+        // The id-bearing reasoning item is dropped; the id: None one is kept.
+        let InputParam::Items(items) = &req.input else {
+            panic!("expected items input");
+        };
+        let reasoning_items: Vec<&InputItem> = items
+            .iter()
+            .filter(|i| matches!(i, InputItem::Reasoning { .. }))
+            .collect();
+        assert_eq!(reasoning_items.len(), 1);
+        assert!(matches!(
+            reasoning_items[0],
+            InputItem::Reasoning {
+                id: None,
+                encrypted_content: Some(_),
+                ..
+            }
+        ));
+
+        // include gains reasoning.encrypted_content because a reasoning item is present.
+        let include = req.include.expect("include should be set");
+        assert!(include
+            .iter()
+            .any(|i| matches!(i, IncludeEnum::ReasoningEncryptedContent)));
+    }
+
+    #[test]
     fn test_responses_api_to_anthropic_messages_conversion() {
         use crate::apis::anthropic::AnthropicApi::Messages;
         use crate::apis::openai_responses::{InputParam, ResponsesAPIRequest};
@@ -1071,7 +1243,7 @@ mod tests {
     }
 
     #[test]
-    fn test_chat_completions_to_responses_api_not_supported() {
+    fn test_chat_completions_to_responses_api_dispatch() {
         use crate::apis::openai::OpenAIApi::Responses;
         use crate::apis::openai::{Message, MessageContent, Role};
 
@@ -1093,15 +1265,17 @@ mod tests {
             &upstream_api,
         ));
 
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(err
-            .message
-            .contains("ResponsesAPI can only be used as a client API"));
+        assert!(result.is_ok());
+        match result.unwrap() {
+            ProviderRequestType::ResponsesAPIRequest(responses_req) => {
+                assert_eq!(responses_req.model, "gpt-4");
+            }
+            _ => panic!("Expected ResponsesAPIRequest variant"),
+        }
     }
 
     #[test]
-    fn test_anthropic_messages_to_responses_api_not_supported() {
+    fn test_anthropic_messages_to_responses_api_dispatch() {
         use crate::apis::anthropic::MessagesRequest as AnthropicMessagesRequest;
         use crate::apis::openai::OpenAIApi::Responses;
 
@@ -1135,11 +1309,14 @@ mod tests {
             &upstream_api,
         ));
 
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(err
-            .message
-            .contains("ResponsesAPI can only be used as a client API"));
+        assert!(result.is_ok());
+        match result.unwrap() {
+            ProviderRequestType::ResponsesAPIRequest(responses_req) => {
+                assert_eq!(responses_req.model, "claude-3-sonnet");
+                assert_eq!(responses_req.max_output_tokens, Some(100));
+            }
+            _ => panic!("Expected ResponsesAPIRequest variant"),
+        }
     }
 
     #[test]

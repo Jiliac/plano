@@ -6,13 +6,18 @@ use crate::apis::amazon_bedrock::{
     ToolUseBlock,
 };
 use crate::apis::anthropic::{
-    MessagesMessage, MessagesMessageContent, MessagesRequest, MessagesRole, MessagesStopReason,
-    MessagesSystemPrompt, MessagesTool, MessagesToolChoice, MessagesToolChoiceType, MessagesUsage,
-    ToolResultContent,
+    MessagesContentBlock, MessagesImageSource, MessagesMessage, MessagesMessageContent,
+    MessagesRequest, MessagesRole, MessagesStopReason, MessagesSystemPrompt, MessagesTool,
+    MessagesToolChoice, MessagesToolChoiceType, MessagesUsage, ToolResultContent,
 };
 use crate::apis::openai::{
     ChatCompletionsRequest, ContentPart, FinishReason, Function, FunctionChoice, Message,
     MessageContent, Role, Tool, ToolCall, ToolChoice, ToolChoiceType, Usage,
+};
+use crate::apis::openai_responses::{
+    IncludeEnum, InputContent, InputItem, InputMessage, InputParam,
+    MessageContent as ResponsesMessageContent, MessageRole as ResponsesMessageRole, NamedFunction,
+    ReasoningEffort, ResponsesAPIRequest, Tool as ResponsesTool, ToolChoice as ResponsesToolChoice,
 };
 use crate::clients::TransformError;
 use crate::transforms::lib::*;
@@ -58,6 +63,290 @@ impl TryFrom<AnthropicMessagesRequest> for ChatCompletionsRequest {
         _chat_completions_req.suppress_max_tokens_if_o3();
         _chat_completions_req.fix_temperature_if_gpt5();
         Ok(_chat_completions_req)
+    }
+}
+
+// Conversion from Anthropic MessagesRequest to OpenAI Responses API request.
+//
+// This is a DIRECT transform (no chaining through ChatCompletions) so that reasoning
+// blocks survive: Anthropic `thinking`/`redacted_thinking` map onto Responses
+// `reasoning` items with their signature carried as `encrypted_content`.
+impl TryFrom<AnthropicMessagesRequest> for ResponsesAPIRequest {
+    type Error = TransformError;
+
+    fn try_from(req: AnthropicMessagesRequest) -> Result<Self, Self::Error> {
+        // system -> instructions (Codex preamble is prepended later in normalize_for_upstream).
+        let instructions = req.system.map(|system| match system {
+            MessagesSystemPrompt::Single(text) => text,
+            MessagesSystemPrompt::Blocks(blocks) => blocks.extract_text(),
+        });
+
+        // messages -> ordered input items.
+        let mut input_items: Vec<InputItem> = Vec::new();
+        for message in req.messages {
+            append_responses_input_items(message, &mut input_items)?;
+        }
+
+        // tools -> flat function tools.
+        let tools = req.tools.map(|tools| {
+            tools
+                .into_iter()
+                .map(|tool| ResponsesTool::Function {
+                    name: tool.name,
+                    description: tool.description,
+                    parameters: Some(tool.input_schema),
+                    strict: None,
+                })
+                .collect::<Vec<_>>()
+        });
+
+        let (tool_choice, parallel_tool_calls) =
+            convert_anthropic_tool_choice_responses(req.tool_choice);
+
+        // Anthropic thinking config -> reasoning effort (budget tiers) + encrypted-content include.
+        let reasoning_effort =
+            req.thinking
+                .as_ref()
+                .map(|thinking| match thinking.budget_tokens.unwrap_or(0) {
+                    b if b < 8000 => ReasoningEffort::Low,
+                    b if b < 24000 => ReasoningEffort::Medium,
+                    _ => ReasoningEffort::High,
+                });
+        let include = if reasoning_effort.is_some() {
+            Some(vec![IncludeEnum::ReasoningEncryptedContent])
+        } else {
+            None
+        };
+
+        // metadata.user_id -> user (if present); metadata itself is passed through.
+        let user = req
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("user_id"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+
+        Ok(ResponsesAPIRequest {
+            model: req.model,
+            input: InputParam::Items(input_items),
+            include,
+            parallel_tool_calls,
+            store: None,
+            instructions,
+            // stream is preserved verbatim so normalize_for_upstream can reject stream=false clearly.
+            stream: req.stream,
+            stream_options: None,
+            conversation: None,
+            tools,
+            tool_choice,
+            // Provider-agnostic here; normalize_for_upstream strips it for ChatGPT upstream.
+            max_output_tokens: Some(req.max_tokens as i32),
+            temperature: req.temperature,
+            top_p: req.top_p,
+            metadata: req.metadata,
+            previous_response_id: None,
+            modalities: None,
+            audio: None,
+            text: None,
+            reasoning_effort,
+            truncation: None,
+            user,
+            max_tool_calls: None,
+            service_tier: None,
+            background: None,
+            top_logprobs: None,
+            // stop_sequences and top_k are dropped: the Responses API has no equivalent.
+        })
+    }
+}
+
+/// Append the Responses API input items for a single Anthropic message, preserving order.
+///
+/// Consecutive text blocks fold into a single plain-string `Message` item (the proven-live
+/// shape); image blocks attach to that message as typed `input_image` content. Reasoning,
+/// tool-use and tool-result blocks flush any pending message and emit their own items so the
+/// replayed order (reasoning -> message -> function call/output) is preserved.
+fn append_responses_input_items(
+    message: MessagesMessage,
+    items: &mut Vec<InputItem>,
+) -> Result<(), TransformError> {
+    let role = match message.role {
+        MessagesRole::User => ResponsesMessageRole::User,
+        MessagesRole::Assistant => ResponsesMessageRole::Assistant,
+        MessagesRole::System => ResponsesMessageRole::System,
+    };
+
+    match message.content {
+        MessagesMessageContent::Single(text) => {
+            items.push(InputItem::Message(InputMessage {
+                role,
+                content: ResponsesMessageContent::Text(text),
+            }));
+        }
+        MessagesMessageContent::Blocks(blocks) => {
+            let mut text_segments: Vec<String> = Vec::new();
+            let mut image_contents: Vec<InputContent> = Vec::new();
+
+            for block in blocks {
+                match block {
+                    MessagesContentBlock::Text { text, .. } => {
+                        text_segments.push(text);
+                    }
+                    MessagesContentBlock::Image { source } => {
+                        let image_url = match source {
+                            MessagesImageSource::Base64 { media_type, data } => {
+                                format!("data:{};base64,{}", media_type, data)
+                            }
+                            MessagesImageSource::Url { url } => url,
+                        };
+                        image_contents.push(InputContent::InputImage {
+                            image_url,
+                            detail: None,
+                        });
+                    }
+                    MessagesContentBlock::Thinking { signature, .. } => {
+                        flush_responses_message(
+                            &role,
+                            &mut text_segments,
+                            &mut image_contents,
+                            items,
+                        );
+                        // id: None is deliberate: normalize only drops id-bearing reasoning items.
+                        items.push(InputItem::Reasoning {
+                            item_type: "reasoning".to_string(),
+                            id: None,
+                            summary: Vec::new(),
+                            content: Vec::new(),
+                            encrypted_content: signature,
+                        });
+                    }
+                    MessagesContentBlock::RedactedThinking { data, .. } => {
+                        flush_responses_message(
+                            &role,
+                            &mut text_segments,
+                            &mut image_contents,
+                            items,
+                        );
+                        items.push(InputItem::Reasoning {
+                            item_type: "reasoning".to_string(),
+                            id: None,
+                            summary: Vec::new(),
+                            content: Vec::new(),
+                            encrypted_content: Some(data),
+                        });
+                    }
+                    MessagesContentBlock::ToolUse {
+                        id, name, input, ..
+                    } => {
+                        flush_responses_message(
+                            &role,
+                            &mut text_segments,
+                            &mut image_contents,
+                            items,
+                        );
+                        items.push(InputItem::FunctionCall {
+                            item_type: "function_call".to_string(),
+                            id: None,
+                            name,
+                            arguments: serde_json::to_string(&input)?,
+                            call_id: id,
+                        });
+                    }
+                    MessagesContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        ..
+                    } => {
+                        flush_responses_message(
+                            &role,
+                            &mut text_segments,
+                            &mut image_contents,
+                            items,
+                        );
+                        items.push(InputItem::FunctionCallOutput {
+                            item_type: "function_call_output".to_string(),
+                            call_id: tool_use_id,
+                            output: serde_json::Value::String(content.extract_text()),
+                        });
+                    }
+                    // Other block kinds (documents, server/MCP tool traffic) have no Responses
+                    // API input equivalent and are dropped.
+                    _ => {}
+                }
+            }
+
+            flush_responses_message(&role, &mut text_segments, &mut image_contents, items);
+        }
+    }
+
+    Ok(())
+}
+
+/// Flush accumulated text/image content into a single `Message` input item.
+///
+/// Text-only content becomes plain-string message content; when images are present the message
+/// carries a typed content array (`input_text`/`output_text` + `input_image`).
+fn flush_responses_message(
+    role: &ResponsesMessageRole,
+    text_segments: &mut Vec<String>,
+    image_contents: &mut Vec<InputContent>,
+    items: &mut Vec<InputItem>,
+) {
+    if text_segments.is_empty() && image_contents.is_empty() {
+        return;
+    }
+
+    let content = if image_contents.is_empty() {
+        ResponsesMessageContent::Text(text_segments.join("\n"))
+    } else {
+        let mut contents: Vec<InputContent> = Vec::new();
+        if !text_segments.is_empty() {
+            let text = text_segments.join("\n");
+            contents.push(match role {
+                ResponsesMessageRole::Assistant => InputContent::OutputText { text },
+                _ => InputContent::InputText { text },
+            });
+        }
+        contents.append(image_contents);
+        ResponsesMessageContent::Items(contents)
+    };
+
+    items.push(InputItem::Message(InputMessage {
+        role: role.clone(),
+        content,
+    }));
+
+    text_segments.clear();
+    image_contents.clear();
+}
+
+/// Convert an Anthropic tool choice into a Responses API tool choice + parallel-calls flag.
+fn convert_anthropic_tool_choice_responses(
+    tool_choice: Option<MessagesToolChoice>,
+) -> (Option<ResponsesToolChoice>, Option<bool>) {
+    match tool_choice {
+        Some(choice) => {
+            let responses_choice = match choice.kind {
+                MessagesToolChoiceType::Auto => {
+                    Some(ResponsesToolChoice::String("auto".to_string()))
+                }
+                MessagesToolChoiceType::Any => {
+                    Some(ResponsesToolChoice::String("required".to_string()))
+                }
+                MessagesToolChoiceType::None => {
+                    Some(ResponsesToolChoice::String("none".to_string()))
+                }
+                MessagesToolChoiceType::Tool => {
+                    choice.name.map(|name| ResponsesToolChoice::Named {
+                        tool_type: "function".to_string(),
+                        function: NamedFunction { name },
+                    })
+                }
+            };
+            let parallel = choice.disable_parallel_tool_use.map(|disable| !disable);
+            (responses_choice, parallel)
+        }
+        None => (None, None),
     }
 }
 
@@ -709,5 +998,248 @@ mod tests {
         } else {
             panic!("Expected text content block");
         }
+    }
+
+    #[test]
+    fn test_anthropic_to_responses_multi_turn_reasoning_and_tools() {
+        use crate::apis::anthropic::{MessagesContentBlock, ThinkingConfig, ToolResultContent};
+
+        let anthropic_request = MessagesRequest {
+            model: "claude-sonnet-4".to_string(),
+            messages: vec![
+                MessagesMessage {
+                    role: MessagesRole::User,
+                    content: MessagesMessageContent::Single("What's the weather?".to_string()),
+                },
+                MessagesMessage {
+                    role: MessagesRole::Assistant,
+                    content: MessagesMessageContent::Blocks(vec![
+                        MessagesContentBlock::Thinking {
+                            thinking: "The user wants weather info".to_string(),
+                            signature: Some("sig-123".to_string()),
+                            cache_control: None,
+                        },
+                        MessagesContentBlock::Text {
+                            text: "Let me check the weather.".to_string(),
+                            cache_control: None,
+                        },
+                        MessagesContentBlock::ToolUse {
+                            id: "toolu_1".to_string(),
+                            name: "get_weather".to_string(),
+                            input: json!({"location": "Paris"}),
+                            cache_control: None,
+                        },
+                    ]),
+                },
+                MessagesMessage {
+                    role: MessagesRole::User,
+                    content: MessagesMessageContent::Blocks(vec![
+                        MessagesContentBlock::ToolResult {
+                            tool_use_id: "toolu_1".to_string(),
+                            is_error: None,
+                            content: ToolResultContent::Text("Sunny, 24C".to_string()),
+                            cache_control: None,
+                        },
+                    ]),
+                },
+            ],
+            max_tokens: 500,
+            container: None,
+            mcp_servers: None,
+            system: Some(MessagesSystemPrompt::Single(
+                "You are a helpful assistant.".to_string(),
+            )),
+            metadata: None,
+            service_tier: None,
+            thinking: Some(ThinkingConfig {
+                thinking_type: "enabled".to_string(),
+                budget_tokens: Some(10000),
+            }),
+            temperature: Some(0.5),
+            top_p: None,
+            top_k: Some(40),
+            stream: Some(true),
+            stop_sequences: Some(vec!["STOP".to_string()]),
+            tools: Some(vec![MessagesTool {
+                name: "get_weather".to_string(),
+                description: Some("Get the weather".to_string()),
+                input_schema: json!({"type": "object", "properties": {}}),
+            }]),
+            tool_choice: Some(MessagesToolChoice {
+                kind: MessagesToolChoiceType::Auto,
+                name: None,
+                disable_parallel_tool_use: Some(true),
+            }),
+        };
+
+        let responses_req: ResponsesAPIRequest = anthropic_request.try_into().unwrap();
+
+        // system -> instructions.
+        assert_eq!(
+            responses_req.instructions.as_deref(),
+            Some("You are a helpful assistant.")
+        );
+
+        // max_tokens -> max_output_tokens; stream preserved verbatim.
+        assert_eq!(responses_req.max_output_tokens, Some(500));
+        assert_eq!(responses_req.stream, Some(true));
+
+        // thinking config (budget 10000) -> Medium effort + encrypted-content include.
+        assert!(matches!(
+            responses_req.reasoning_effort,
+            Some(ReasoningEffort::Medium)
+        ));
+        assert!(responses_req
+            .include
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|i| matches!(i, IncludeEnum::ReasoningEncryptedContent)));
+
+        // disable_parallel_tool_use: true -> parallel_tool_calls: false.
+        assert_eq!(responses_req.parallel_tool_calls, Some(false));
+
+        // tool_choice auto.
+        assert!(matches!(
+            responses_req.tool_choice,
+            Some(ResponsesToolChoice::String(ref s)) if s == "auto"
+        ));
+
+        // tools mapped to flat function form.
+        let tools = responses_req.tools.as_ref().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert!(matches!(
+            &tools[0],
+            ResponsesTool::Function { name, .. } if name == "get_weather"
+        ));
+
+        // Ordered input items: user msg, reasoning, assistant msg, function call, function output.
+        let InputParam::Items(items) = &responses_req.input else {
+            panic!("expected items input");
+        };
+        assert_eq!(items.len(), 5);
+
+        assert!(matches!(
+            &items[0],
+            InputItem::Message(InputMessage {
+                role: ResponsesMessageRole::User,
+                content: ResponsesMessageContent::Text(t),
+            }) if t == "What's the weather?"
+        ));
+
+        // Thinking -> Reasoning{id:None, encrypted_content = signature}.
+        assert!(matches!(
+            &items[1],
+            InputItem::Reasoning {
+                id: None,
+                encrypted_content: Some(sig),
+                ..
+            } if sig == "sig-123"
+        ));
+
+        assert!(matches!(
+            &items[2],
+            InputItem::Message(InputMessage {
+                role: ResponsesMessageRole::Assistant,
+                content: ResponsesMessageContent::Text(t),
+            }) if t == "Let me check the weather."
+        ));
+
+        // ToolUse -> FunctionCall with call_id linkage and id: None.
+        assert!(matches!(
+            &items[3],
+            InputItem::FunctionCall {
+                id: None,
+                name,
+                call_id,
+                arguments,
+                ..
+            } if name == "get_weather" && call_id == "toolu_1" && arguments.contains("Paris")
+        ));
+
+        // ToolResult -> FunctionCallOutput with matching call_id and text output.
+        assert!(matches!(
+            &items[4],
+            InputItem::FunctionCallOutput {
+                call_id,
+                output,
+                ..
+            } if call_id == "toolu_1"
+                && output.as_str() == Some("Sunny, 24C")
+        ));
+    }
+
+    #[test]
+    fn test_anthropic_to_responses_no_thinking_no_include() {
+        let anthropic_request = MessagesRequest {
+            model: "claude-sonnet-4".to_string(),
+            messages: vec![MessagesMessage {
+                role: MessagesRole::User,
+                content: MessagesMessageContent::Single("Hello".to_string()),
+            }],
+            max_tokens: 128,
+            container: None,
+            mcp_servers: None,
+            system: None,
+            metadata: None,
+            service_tier: None,
+            thinking: None,
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            stream: Some(false),
+            stop_sequences: None,
+            tools: None,
+            tool_choice: None,
+        };
+
+        let responses_req: ResponsesAPIRequest = anthropic_request.try_into().unwrap();
+
+        assert!(responses_req.reasoning_effort.is_none());
+        assert!(responses_req.include.is_none());
+        // stream=false is preserved so downstream normalize can reject it clearly.
+        assert_eq!(responses_req.stream, Some(false));
+    }
+
+    #[test]
+    fn test_anthropic_to_responses_thinking_budget_tiers() {
+        use crate::apis::anthropic::ThinkingConfig;
+
+        let build = |budget: u32| MessagesRequest {
+            model: "claude-sonnet-4".to_string(),
+            messages: vec![MessagesMessage {
+                role: MessagesRole::User,
+                content: MessagesMessageContent::Single("Hi".to_string()),
+            }],
+            max_tokens: 128,
+            container: None,
+            mcp_servers: None,
+            system: None,
+            metadata: None,
+            service_tier: None,
+            thinking: Some(ThinkingConfig {
+                thinking_type: "enabled".to_string(),
+                budget_tokens: Some(budget),
+            }),
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            stream: None,
+            stop_sequences: None,
+            tools: None,
+            tool_choice: None,
+        };
+
+        let low: ResponsesAPIRequest = build(4000).try_into().unwrap();
+        assert!(matches!(low.reasoning_effort, Some(ReasoningEffort::Low)));
+
+        let medium: ResponsesAPIRequest = build(8000).try_into().unwrap();
+        assert!(matches!(
+            medium.reasoning_effort,
+            Some(ReasoningEffort::Medium)
+        ));
+
+        let high: ResponsesAPIRequest = build(30000).try_into().unwrap();
+        assert!(matches!(high.reasoning_effort, Some(ReasoningEffort::High)));
     }
 }
