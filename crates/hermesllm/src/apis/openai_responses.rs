@@ -20,6 +20,21 @@ impl TryFrom<&[u8]> for ResponsesAPIResponse {
     }
 }
 
+/// Deserialize a field tolerating both an omitted key and an explicit `null`,
+/// falling back to `T::default()`. Paired with `#[serde(default, ...)]` so a
+/// missing key also defaults. Used for `ResponsesAPIResponse` config-echo fields
+/// (temperature, top_p, tool_choice, ...) that some backends (e.g. gpt-5.4)
+/// leave off or null when the request omitted them. Without this, the terminal
+/// `response.completed` event fails to deserialize and is silently dropped,
+/// truncating the streamed closing ladder.
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 // ============================================================================
 // Request Structs - CreateResponse
 // ============================================================================
@@ -524,6 +539,7 @@ pub struct ResponsesAPIResponse {
     pub usage: Option<ResponseUsage>,
 
     /// Whether to allow parallel tool calls
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub parallel_tool_calls: bool,
 
     /// Conversation state
@@ -533,18 +549,23 @@ pub struct ResponsesAPIResponse {
     pub previous_response_id: Option<String>,
 
     /// Tools available
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub tools: Vec<Tool>,
 
     /// Tool choice setting
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub tool_choice: String,
 
     /// Temperature setting
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub temperature: f32,
 
     /// Top-p setting
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub top_p: f32,
 
     /// Metadata
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub metadata: HashMap<String, serde_json::Value>,
 
     /// Truncation setting
@@ -1674,6 +1695,29 @@ impl crate::providers::streaming_response::ProviderStreamResponse for ResponsesA
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Regression: a `ResponsesAPIResponse` must deserialize even when the
+    /// backend omits (or nulls) config-echo fields temperature/top_p/tool_choice/
+    /// parallel_tool_calls/tools/metadata. gpt-5.4 leaves these off when the
+    /// request carried no sampling params; without the null-default handling the
+    /// terminal `response.completed` event failed to parse and the streamed
+    /// closing ladder was silently dropped.
+    #[test]
+    fn test_responses_response_tolerates_missing_and_null_config_fields() {
+        // temperature/top_p omitted entirely, tool_choice explicitly null.
+        let missing = r#"{
+            "id":"resp_1","object":"response","created_at":1,"status":"completed",
+            "error":null,"incomplete_details":null,"model":"gpt-5.4",
+            "output":[],"usage":null,"tool_choice":null,"metadata":{}
+        }"#;
+        let resp: ResponsesAPIResponse = serde_json::from_str(missing)
+            .expect("must deserialize with missing/null config fields");
+        assert_eq!(resp.temperature, 0.0);
+        assert_eq!(resp.top_p, 0.0);
+        assert!(!resp.parallel_tool_calls);
+        assert!(resp.tool_choice.is_empty());
+        assert!(resp.tools.is_empty());
+    }
 
     /// Task C guard: a reasoning output item deserializes WITHOUT a `summary`
     /// field (now `#[serde(default)]`) and WITH optional `content`,

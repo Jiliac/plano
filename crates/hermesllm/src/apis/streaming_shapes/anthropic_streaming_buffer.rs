@@ -1200,6 +1200,106 @@ data: [DONE]"#;
         result
     }
 
+    /// Split a raw SSE stream into one chunk per event (on `\n\n` boundaries),
+    /// preserving the terminator so each chunk is a self-contained event. This
+    /// mirrors the live gpt-5.4 stream shape where the terminal events —
+    /// including `response.completed` — each arrive as their own isolated
+    /// TCP/decompression chunk.
+    fn split_into_event_chunks(stream: &str) -> Vec<Vec<u8>> {
+        let mut chunks = Vec::new();
+        let mut rest = stream;
+        while let Some(idx) = rest.find("\n\n") {
+            let end = idx + 2;
+            chunks.push(rest.as_bytes()[..end].to_vec());
+            rest = &rest[end..];
+        }
+        if !rest.is_empty() {
+            chunks.push(rest.as_bytes().to_vec());
+        }
+        chunks
+    }
+
+    /// Regression for the live gpt-5.4 truncation: the terminal events (and in
+    /// particular `response.completed`) arrive as isolated final chunks, and
+    /// `to_bytes()` is flushed after every chunk. The full Anthropic closing
+    /// ladder (content_block_stop -> message_delta -> message_stop) must still be
+    /// emitted, exactly once.
+    #[test]
+    fn responses_completed_as_isolated_final_chunk_emits_closing_ladder() {
+        let chunks = split_into_event_chunks(GPT56_RESPONSES_STREAM);
+        // Sanity: the last chunk is exactly the `response.completed` event.
+        let last = String::from_utf8(chunks.last().unwrap().clone()).unwrap();
+        assert!(
+            last.contains("response.completed") && !last.contains("output_item.done"),
+            "final chunk must be the isolated response.completed event, got:\n{last}"
+        );
+
+        let chunk_refs: Vec<&[u8]> = chunks.iter().map(|c| c.as_slice()).collect();
+        let out = run_responses_to_anthropic(&chunk_refs);
+
+        assert_eq!(
+            out.matches("event: content_block_stop").count(),
+            out.matches("event: content_block_start").count(),
+            "content_block_start/stop must stay balanced. Output:\n{out}"
+        );
+        assert_eq!(
+            out.matches("event: message_delta").count(),
+            1,
+            "closing message_delta must be emitted exactly once. Output:\n{out}"
+        );
+        assert_eq!(
+            out.matches("event: message_stop").count(),
+            1,
+            "exactly one message_stop must be emitted. Output:\n{out}"
+        );
+        assert!(
+            out.contains("\"output_tokens\":16"),
+            "terminal usage must be carried through. Output:\n{out}"
+        );
+    }
+
+    // gpt-5.4-shaped stream whose terminal `response.completed` OMITS the
+    // config-echo fields temperature/top_p/tool_choice — the backend leaves them
+    // off when the request carried no sampling params (the Anthropic leg sends
+    // none). This is the live Smoke 3b shape: text streams, then the closing
+    // ladder is dropped because the completed event fails to deserialize.
+    const GPT54_COMPLETED_NO_SAMPLING: &str = concat!(
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"content_index\":0,\"delta\":\"hello codex\",\"item_id\":\"msg_1\",\"output_index\":0,\"sequence_number\":4}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"created_at\":1,\"status\":\"completed\",\"error\":null,\"incomplete_details\":null,\"model\":\"gpt-5.4\",\"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"annotations\":[],\"text\":\"hello codex\"}],\"role\":\"assistant\"}],\"usage\":{\"input_tokens\":44,\"output_tokens\":7,\"total_tokens\":51},\"parallel_tool_calls\":true,\"tools\":[],\"metadata\":{}},\"sequence_number\":5}\n\n",
+    );
+
+    /// Regression for the live gpt-5.4 truncation (Smoke 3b): when the terminal
+    /// `response.completed` omits config-echo fields (temperature/top_p/
+    /// tool_choice), it must still deserialize and drive the full Anthropic
+    /// closing ladder — not be silently dropped, which left the client hanging
+    /// after the last text delta with no content_block_stop/message_delta/
+    /// message_stop.
+    #[test]
+    fn responses_completed_without_sampling_fields_still_closes_stream() {
+        let out = run_responses_to_anthropic(&[GPT54_COMPLETED_NO_SAMPLING.as_bytes()]);
+        assert_eq!(
+            out.matches("event: content_block_stop").count(),
+            1,
+            "must close the text block. Output:\n{out}"
+        );
+        assert_eq!(
+            out.matches("event: message_delta").count(),
+            1,
+            "must emit the closing message_delta. Output:\n{out}"
+        );
+        assert_eq!(
+            out.matches("event: message_stop").count(),
+            1,
+            "must emit exactly one message_stop. Output:\n{out}"
+        );
+        assert!(
+            out.contains("\"output_tokens\":7"),
+            "terminal usage must carry through. Output:\n{out}"
+        );
+    }
+
     #[test]
     fn responses_stream_replay_is_stable_across_chunk_boundaries() {
         let whole = normalize_msg_id(&run_responses_to_anthropic(&[

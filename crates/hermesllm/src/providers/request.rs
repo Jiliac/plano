@@ -153,6 +153,15 @@ impl ProviderRequestType {
                 req.max_output_tokens = None;
                 req.truncation = None;
 
+                // The Codex backend rejects metadata/user (Anthropic clients such as Claude
+                // Code always send metadata.user_id) and sampling params temperature/top_p
+                // ("Unsupported parameter: ..." 400s). Strip them for the ChatGPT upstream only;
+                // other Responses upstreams keep these fields.
+                req.metadata = None;
+                req.user = None;
+                req.temperature = None;
+                req.top_p = None;
+
                 // Drop reasoning items that carry an id (rs_* item refs): they are invalid under
                 // store=false. Reasoning items minted locally (id: None) are kept for replay.
                 if let InputParam::Items(items) = &mut req.input {
@@ -1134,6 +1143,75 @@ mod tests {
         assert!(include
             .iter()
             .any(|i| matches!(i, IncludeEnum::ReasoningEncryptedContent)));
+    }
+
+    #[test]
+    fn test_normalize_for_upstream_chatgpt_strips_metadata_user_and_sampling() {
+        use crate::apis::openai::OpenAIApi;
+        use crate::apis::openai_responses::{InputParam, ResponsesAPIRequest};
+
+        let mut metadata = HashMap::new();
+        metadata.insert(
+            "user_id".to_string(),
+            serde_json::json!("{\"session_id\":\"abc\"}"),
+        );
+
+        let mut request = ProviderRequestType::ResponsesAPIRequest(ResponsesAPIRequest {
+            model: "gpt-5.6-luna".to_string(),
+            input: InputParam::Text("hi".to_string()),
+            include: None,
+            parallel_tool_calls: None,
+            store: None,
+            instructions: None,
+            stream: Some(true),
+            stream_options: None,
+            conversation: None,
+            tools: None,
+            tool_choice: None,
+            max_output_tokens: None,
+            temperature: Some(1.0),
+            top_p: Some(0.9),
+            metadata: Some(metadata),
+            previous_response_id: None,
+            modalities: None,
+            audio: None,
+            text: None,
+            reasoning_effort: None,
+            truncation: None,
+            user: Some("{\"session_id\":\"abc\"}".to_string()),
+            max_tool_calls: None,
+            service_tier: None,
+            background: None,
+            top_logprobs: None,
+        });
+
+        request
+            .normalize_for_upstream(
+                ProviderId::ChatGPT,
+                &SupportedUpstreamAPIs::OpenAIResponsesAPI(OpenAIApi::Responses),
+            )
+            .unwrap();
+
+        let ProviderRequestType::ResponsesAPIRequest(req) = request else {
+            panic!("expected responses request");
+        };
+
+        // Codex rejects these; they must be stripped for the ChatGPT upstream.
+        assert_eq!(req.metadata, None);
+        assert_eq!(req.user, None);
+        assert_eq!(req.temperature, None);
+        assert_eq!(req.top_p, None);
+
+        // And they must be absent from the serialized upstream payload.
+        let json: serde_json::Value = serde_json::to_value(&req).expect("valid json");
+        let obj = json.as_object().expect("object");
+        assert!(!obj.contains_key("metadata"), "metadata must be absent");
+        assert!(!obj.contains_key("user"), "user must be absent");
+        assert!(
+            !obj.contains_key("temperature"),
+            "temperature must be absent"
+        );
+        assert!(!obj.contains_key("top_p"), "top_p must be absent");
     }
 
     #[test]
